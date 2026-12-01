@@ -89,10 +89,10 @@ export default function ReviewDeck({ items, onClose, onDecide, onEditLabel }: Pr
   if (!item) {
     return (
       <div className="card">
-        <h3>Review abgeschlossen</h3>
-        <p className="stat-label">{done} Items entschieden.</p>
+        <h3>Review complete</h3>
+        <p className="stat-label">{done} items decided.</p>
         <button className="button button-primary" onClick={onClose}>
-          Zurück zur Tabelle
+          Back to table
         </button>
       </div>
     );
@@ -102,17 +102,16 @@ export default function ReviewDeck({ items, onClose, onDecide, onEditLabel }: Pr
 
   return (
     <div
-      className="card"
+      className="card review-card"
       role="region"
-      aria-label="Review-Karte"
-      style={{ width: "100%", maxWidth: "100%", margin: "12px 0", padding: "var(--space-5)" }}
+      aria-label="Review card"
     >
       <div className="field-row" style={{ justifyContent: "space-between" }}>
         <span className="stat-label">
-          Karte {index + 1}/{reviewable.length} · {done} entschieden
+          Card {index + 1}/{reviewable.length} · {done} decided
         </span>
         <button className="button button-ghost" onClick={onClose} title="Esc">
-          Beenden
+          Close
         </button>
       </div>
 
@@ -134,14 +133,14 @@ export default function ReviewDeck({ items, onClose, onDecide, onEditLabel }: Pr
               onKeyDown={(e) => {
                 if (e.key === "Enter") void commitLabel(labelDraft);
               }}
-              placeholder="neues Label (kebab-case)"
+              placeholder="new label (kebab-case)"
               style={{ width: 220 }}
             />
             <button
               className="button button-primary"
               onClick={() => void commitLabel(labelDraft)}
             >
-              Speichern (Enter)
+              Save (Enter)
             </button>
           </>
         ) : (
@@ -163,17 +162,17 @@ export default function ReviewDeck({ items, onClose, onDecide, onEditLabel }: Pr
           marginTop: "var(--space-4)",
         }}
       >
-        <button className="button button-primary" onClick={() => void decide("approved")}>
-          Genehmigen <span className="stat-label">(y)</span>
+        <button className="button button-success" onClick={() => void decide("approved")}>
+          Approve <span className="stat-label">(y)</span>
         </button>
-        <button className="button" onClick={() => void decide("rejected")}>
-          Verwerfen <span className="stat-label">(r)</span>
+        <button className="button button-danger" onClick={() => void decide("rejected")}>
+          Reject <span className="stat-label">(r)</span>
         </button>
-        <button className="button" onClick={() => setEditing(true)}>
-          Label ändern <span className="stat-label">(e)</span>
+        <button className="button button-ghost" onClick={() => setEditing(true)}>
+          Change label <span className="stat-label">(e)</span>
         </button>
         <button className="button button-ghost" onClick={advance}>
-          Überspringen <span className="stat-label">(k)</span>
+          Skip <span className="stat-label">(k)</span>
         </button>
       </div>
     </div>

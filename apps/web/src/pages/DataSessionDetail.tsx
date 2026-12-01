@@ -2,12 +2,13 @@ import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api, type DataSession, type DataRun } from "../api/client";
 import HelpBubble from "../components/HelpBubble";
+import { shortDate, statusBadge } from "../format";
 
 const STAGE_HINTS: Record<string, string> = {
-  structured_import: "Strukturierter JSON-Import (Entities/Relations → Items)",
-  chunk: "Text-Chunking einer Quelle",
-  ai_annotate: "KI-Annotation (OpenAI-kompatibler Provider)",
-  export: "Per-Head-JSONL-Artefakte",
+  structured_import: "Structured JSON import (entities/relations → items)",
+  chunk: "Text chunking of a source",
+  ai_annotate: "AI annotation (OpenAI-compatible provider)",
+  export: "Per-head JSONL artifacts",
 };
 
 /** Detail page of one training-data session: its runs, plus creating new
@@ -72,26 +73,26 @@ export default function DataSessionDetail() {
   };
 
   if (!session) {
-    return <div className="empty-state">{error ?? "Lädt…"}</div>;
+    return <div className="empty-state">{error ?? "Loading…"}</div>;
   }
 
   return (
-    <div>
+    <div className="page-stack">
       <div className="page-header">
         <h1>
           Session: {session.name} <HelpBubble helpId="data-runs.pipeline" />
         </h1>
-        <p>{session.notes || "Kuratierungs-Session"}</p>
+        <p>{session.notes || "Curation session"}</p>
       </div>
 
-      {error && <div className="empty-state">{error}</div>}
+      {error && <div className="form-error">{error}</div>}
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <h3>Run in dieser Session anlegen</h3>
+      <div className="card">
+        <h3 className="card-title">Create a run in this session</h3>
         <div className="field-row" style={{ flexWrap: "wrap", gap: 8 }}>
           <input
             className="input"
-            placeholder="Run-Name, z.B. kurierung-v1"
+            placeholder="Run name, e.g. curation-v1"
             value={runName}
             onChange={(e) => setRunName(e.target.value)}
             style={{ width: 280 }}
@@ -100,31 +101,31 @@ export default function DataSessionDetail() {
             className="button button-primary"
             disabled={busy || !runName.trim()}
             onClick={() => void createRun("import")}
-            title="Stages: strukturierter Import + Export — im Run-Editor frei konfigurierbar"
+            title="Stages: structured import + export — freely configurable in the run editor"
           >
-            Mit Import-Pipeline anlegen
+            Create with import pipeline
           </button>
           <button
             className="button"
             disabled={busy || !runName.trim()}
             onClick={() => void createRun("empty")}
           >
-            Leeren Run anlegen
+            Create empty run
           </button>
         </div>
       </div>
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <h3>Bestehenden Run zuordnen</h3>
+      <div className="card">
+        <h3 className="card-title">Assign an existing run</h3>
         <div className="field-row" style={{ flexWrap: "wrap", gap: 8 }}>
           <select
             className="select"
             value={assignId}
             onChange={(e) => setAssignId(e.target.value)}
-            aria-label="Bestehenden Run auswählen"
+            aria-label="Choose an existing run"
             style={{ width: 320 }}
           >
-            <option value="">— Run auswählen —</option>
+            <option value="">— choose a run —</option>
             {orphans.map((r) => (
               <option key={r.id} value={r.id}>
                 {r.name}
@@ -146,35 +147,36 @@ export default function DataSessionDetail() {
               }
             }}
           >
-            Zuordnen
+            Assign
           </button>
         </div>
       </div>
 
-      <table className="table">
-        <thead>
+      <div className="card">
+        <table className="table">
+          <thead>
           <tr>
             <th>Run</th>
             <th>Status</th>
             <th>Stages</th>
             <th>Dataset</th>
-            <th>Aktualisiert</th>
+            <th>Updated</th>
             <th />
           </tr>
         </thead>
         <tbody>
           {runs.length === 0 && (
             <tr>
-              <td colSpan={6}>Noch keine Runs in dieser Session.</td>
+              <td colSpan={6}>No runs in this session yet.</td>
             </tr>
           )}
           {runs.map((run) => (
             <tr key={run.id}>
               <td>{run.name}</td>
               <td>
-                <span className="badge badge-neutral">{run.status}</span>
+                <span className={statusBadge(run.status)}>{run.status}</span>
               </td>
-              <td style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
+              <td className="cell-mono">
                 {Array.isArray(run.stages)
                   ? run.stages.map((s) => s.kind).join(" → ")
                   : "—"}
@@ -188,25 +190,26 @@ export default function DataSessionDetail() {
                   "—"
                 )}
               </td>
-              <td>{new Date(run.updated_at).toLocaleString()}</td>
+              <td>{shortDate(run.updated_at)}</td>
               <td>
                 <div className="field-row" style={{ gap: 6, marginBottom: 0 }}>
                   <Link className="button" to={`/training-data/runs/${run.id}`}>
-                    Pipeline öffnen
+                    Open pipeline
                   </Link>
                   <button
                     className="button button-primary"
                     disabled={busy}
                     onClick={() => void executeRun(run.id)}
                   >
-                    Ausführen
+                    Execute
                   </button>
                 </div>
               </td>
             </tr>
           ))}
         </tbody>
-      </table>
+        </table>
+      </div>
 
       <p className="stat-label" style={{ marginTop: 8 }}>
         Stage-Arten: {Object.entries(STAGE_HINTS).map(([k, v]) => `${k} — ${v}`).join(" · ")}

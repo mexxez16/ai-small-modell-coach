@@ -1,8 +1,11 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { api, type DataRun, type DataRunStage, type DataSession, type SourceDoc } from "../api/client";
+import CodeEditor from "../components/CodeEditor";
 import HelpBubble from "../components/HelpBubble";
+import PromptChatBox from "../components/PromptChatBox";
 import ReviewDeck from "../components/ReviewDeck";
+import { itemStatusBadge, shortDate, statusBadge } from "../format";
 
 /**
  * Training-data runs: each run is a freely configurable curation pipeline.
@@ -36,7 +39,7 @@ function ReviewCurationBlock({
   if (!hasDataset) {
     return (
       <div className="empty-state">
-        Curation erscheint hier, sobald die Pipeline ausgeführt wurde.
+        Curation appears here once the pipeline has run.
       </div>
     );
   }
@@ -49,19 +52,19 @@ function ReviewCurationBlock({
 
   return (
     <div>
-      <div className="field-row" style={{ flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+      <div className="curation-toolbar">
         <span className="stat-label">
-          Zur Sichtung: {raw.length} von {runItems.length} Items (raw)
+          To review: {raw.length} of {runItems.length} items (raw)
         </span>
-        <div className="field-row" style={{ gap: 4 }}>
+        <div className="review-switch" role="group" aria-label="Review mode">
           {(["deck", "both", "table"] as const).map((mode) => (
             <button
               key={mode}
-              className={`button ${reviewMode === mode ? "button-primary" : "button-ghost"}`}
+              className={`button ${reviewMode === mode ? "is-active" : ""}`}
               disabled={raw.length === 0}
               onClick={() => setReviewMode(mode)}
             >
-              {mode === "deck" ? "Karten-Review" : mode === "both" ? "Karte + Tabelle" : "Tabellen-Review"}
+              {mode === "deck" ? "Card review" : mode === "both" ? "Card + table" : "Table review"}
             </button>
           ))}
         </div>
@@ -72,23 +75,28 @@ function ReviewCurationBlock({
             setPageSize(Number(e.target.value));
             setPage(0);
           }}
-          aria-label="Einträge pro Seite"
-          title="Einträge pro Seite"
+          aria-label="items per page"
         >
           <option value={10}>10</option>
           <option value={20}>20</option>
           <option value={50}>50</option>
         </select>
         <span className="stat-label">
-          Seite {safePage + 1}/{pageCount}
+          Page {safePage + 1}/{pageCount}
         </span>
-        <button className="button button-ghost" disabled={safePage === 0} onClick={() => setPage(safePage - 1)}>
+        <button
+          className="button button-ghost button-icon"
+          disabled={safePage === 0}
+          onClick={() => setPage(safePage - 1)}
+          aria-label="Previous page"
+        >
           ←
         </button>
         <button
-          className="button button-ghost"
+          className="button button-ghost button-icon"
           disabled={safePage >= pageCount - 1}
           onClick={() => setPage(safePage + 1)}
+          aria-label="Next page"
         >
           →
         </button>
@@ -105,14 +113,15 @@ function ReviewCurationBlock({
 
       {(reviewMode === "both" || reviewMode === "table") && (
         <>
-        <h4 className="card-section-title">Review-Tabelle</h4>
+        <h4 className="card-section-title">Review table</h4>
       <div className="config-panel">
+      <div className="table-scroll">
       <table className="table" style={{ marginTop: 0, marginBottom: 0 }}>
         <thead>
           <tr>
-            <th>Inhalt</th>
+            <th>Content</th>
             <th>Label</th>
-            <th style={{ width: 210 }}>Aktionen</th>
+            <th style={{ width: 210 }}>Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -124,13 +133,13 @@ function ReviewCurationBlock({
               <td>
                 <span className="badge badge-neutral">{item.label}</span>
               </td>
-              <td>
+              <td style={{ minWidth: 240 }}>
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-                  <button className="button button-primary" onClick={() => void onDecide(item.id, "approved")}>
-                    Genehmigen
+                  <button className="button button-success" onClick={() => void onDecide(item.id, "approved")}>
+                    Approve
                   </button>
-                  <button className="button" onClick={() => void onDecide(item.id, "rejected")}>
-                    Verwerfen
+                  <button className="button button-danger" onClick={() => void onDecide(item.id, "rejected")}>
+                    Reject
                   </button>
                 </div>
               </td>
@@ -138,22 +147,23 @@ function ReviewCurationBlock({
           ))}
           {rows.length === 0 && (
             <tr>
-              <td colSpan={3}>Keine offenen Items.</td>
+              <td colSpan={3}>No open items.</td>
             </tr>
           )}
         </tbody>
       </table>
       </div>
+      </div>
       </>
       )}
       <div className="config-panel" style={{ marginTop: 14 }}>        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <h4 className="card-section-title" style={{ margin: 0 }}>Sammel-Aktionen pro Label</h4>
+          <h4 className="card-section-title" style={{ margin: 0 }}>Bulk actions per label</h4>
           <button
             className="button button-primary"
             disabled={raw.length === 0}
             onClick={() => void Promise.all(labels.flatMap((label) => raw.filter((i) => i.label === label).map((i) => onDecide(i.id, "approved"))))}
           >
-            Alle Genehmigen
+            Approve all
           </button>
         </div>
         <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto auto", gap: 6, alignItems: "center", marginTop: 6 }}>
@@ -161,14 +171,14 @@ function ReviewCurationBlock({
             <Fragment key={label}>
               <span className="badge badge-neutral" style={{ justifyContent: "flex-start" }}>{label}</span>
               <span className="stat-label" style={{ textAlign: "right" }}>
-                {raw.filter((i) => i.label === label).length} offen
+                {raw.filter((i) => i.label === label).length} open
               </span>
               <span style={{ display: "flex", gap: 6 }}>
-                <button className="button button-primary" onClick={() => void Promise.all(raw.filter((i) => i.label === label).map((i) => onDecide(i.id, "approved")))}>
-                  Genehmigen
+                <button className="button button-success" onClick={() => void Promise.all(raw.filter((i) => i.label === label).map((i) => onDecide(i.id, "approved")))}>
+                  Approve
                 </button>
-                <button className="button" onClick={() => void Promise.all(raw.filter((i) => i.label === label).map((i) => onDecide(i.id, "rejected")))}>
-                  Verwerfen
+                <button className="button button-danger" onClick={() => void Promise.all(raw.filter((i) => i.label === label).map((i) => onDecide(i.id, "rejected")))}>
+                  Reject
                 </button>
               </span>
             </Fragment>
@@ -180,6 +190,15 @@ function ReviewCurationBlock({
 }
 
 const STATUS_OPTIONS = ["draft", "running", "completed", "failed"];
+
+/** Pipeline stages as the numbered section cards name them. */
+const STAGE_LABELS: Record<string, string> = {
+  structured_import: "1 · Data Input Selection",
+  ssot_import: "1 · Data Input Selection",
+  chunk: "2 · Pre-Processing",
+  ai_annotate: "4 · Data Processing",
+  export: "3 · Data Output Settings → 6 · Data Output",
+};
 
 /*** Config management for one pipeline step: the step's config file is
  * shown and hand-editable ("Config anzeigen"); picking applies its values to
@@ -218,6 +237,20 @@ function StepConfigControls({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [step, show, dirty, JSON.stringify(payload ?? {})]);
 
+  // Immediate sync when a section save (PUT) succeeded — no timing guess.
+  useEffect(() => {
+    const onSaved = (e: Event) => {
+      const detail = (e as CustomEvent<{ step?: string }>).detail;
+      if (!detail || detail.step !== step || dirty || !show) return;
+      fetch(`/api/config/${encodeURIComponent(step)}`)
+        .then((r) => r.json() as Promise<Record<string, unknown>>)
+        .then((data) => setText(JSON.stringify(data, null, 2)))
+        .catch(() => {});
+    };
+    window.addEventListener("coach:step-config-saved", onSaved);
+    return () => window.removeEventListener("coach:step-config-saved", onSaved);
+  }, [step, dirty, show]);
+
 
   const reloadList = async () => {
     try {
@@ -234,7 +267,7 @@ function StepConfigControls({
       const parsed = JSON.parse(text || "{}") as Record<string, unknown>;
       return parsed;
     } catch (err) {
-      setMsg(`Ungültiges JSON: ${err instanceof Error ? err.message : err}`);
+      setMsg(`Invalid JSON: ${err instanceof Error ? err.message : err}`);
       return null;
     }
   };
@@ -250,9 +283,9 @@ function StepConfigControls({
     if (res.ok) {
       onApply(parsed);
       setDirty(false);
-      setMsg("Config gespeichert — Abschnitt aktualisiert.");
+      setMsg("Config saved — section updated.");
     } else {
-      setMsg(`Speichern fehlgeschlagen (${res.status}).`);
+      setMsg(`Saving failed (${res.status}).`);
     }
   };
 
@@ -269,15 +302,15 @@ function StepConfigControls({
               `/api/config/${encodeURIComponent(step)}/${encodeURIComponent(name)}`,
             );
             const data = (await res.json()) as Record<string, unknown>;
-            // Show the chosen file for hand-editing; applying happens via Speichern.
+            // Show the chosen file for hand-editing; applying happens via Save.
             setText(JSON.stringify(data, null, 2));
             setDirty(false);
             setShow(true);
-            setMsg(`Config "${name}" geladen — Speichern wendet sie an.`);
+            setMsg(`Config "${name}" loaded — saving applies it.`);
           }}
-          aria-label="Config-Variante wählen"
+          aria-label="Choose config variant"
         >
-          <option value="">— Config-Variante laden —</option>
+          <option value="">— load config variant —</option>
           {configs.map((c) => (
             <option key={c} value={c}>
               {c}
@@ -287,39 +320,28 @@ function StepConfigControls({
         <button
           className="button"
           onClick={() => setShow((v) => !v)}
-          title="Config-Datei dieses Schritts anzeigen und von Hand bearbeiten"
+          title="Show and hand-edit this step's config file"
         >
-          {show ? "▲ Config verbergen" : "Config anzeigen"}
+          {show ? "▲ Hide config" : "Show config"}
         </button>
       </div>
       {show && (
-        <div
-          style={{
-            marginTop: 6,
-            background: "var(--color-bg)",
-            border: "1px solid var(--color-border)",
-            borderRadius: "var(--radius-md)",
-            padding: 10,
-          }}
-        >
-          <textarea
-            className="input"
+        <div className="config-view">
+          <CodeEditor
             value={text}
-            onChange={(e) => {
+            onChange={(v) => {
               setDirty(true);
-              setText(e.target.value);
+              setText(v);
             }}
-            rows={Math.min(14, Math.max(5, text.split("\n").length))}
-            style={{ width: "100%", fontFamily: "var(--font-mono)", fontSize: 12.5 }}
-            spellCheck={false}
+            rows={Math.min(24, Math.max(5, text.split("\n").length))}
           />
           <div className="field-row" style={{ flexWrap: "wrap", gap: 8, marginTop: 6, alignItems: "center" }}>
             <button className="button button-primary" onClick={() => void saveActive()}>
-              Speichern + anwenden
+              Save + apply
             </button>
             <input
               className="input"
-              placeholder="Als Variante speichern unter…"
+              placeholder="Save as variant…"
               value={variantName}
               onChange={(e) => setVariantName(e.target.value)}
               style={{ width: 200 }}
@@ -340,14 +362,14 @@ function StepConfigControls({
                     },
                   );
                   if (res.ok) {
-                    setMsg(`Variante "${variantName.trim()}" gespeichert.`);
+                    setMsg(`Variant "${variantName.trim()}" saved.`);
                     setVariantName("");
                     await reloadList();
                   }
                 })()
               }
             >
-              Variante speichern
+              Save variant
             </button>
             <button
               className="button button-ghost"
@@ -355,11 +377,11 @@ function StepConfigControls({
                 const parsed = parseText();
                 if (parsed !== null) {
                   onApply(parsed);
-                  setMsg("Werte in den Abschnitt übernommen.");
+                  setMsg("Values applied to the section.");
                 }
               }}
             >
-              Ohne Speichern anwenden
+              Apply without saving
             </button>
           </div>
         </div>
@@ -372,12 +394,91 @@ function StepConfigControls({
     </div>
   );
 }
+// Fixed per-component architecture lists (spaCy docs); the UI probe against
+// the installed environment is a separate, optional step.
+const ARCHITECTURES: Record<string, string[]> = {
+  textcat: [
+    "spacy.TextCatEnsemble.v2",
+    "spacy.TextCatReduce.v1",
+    "spacy.TextCatBOW.v3",
+    "spacy.TextCatParametricAttention.v1",
+    "spacy.TextCatCNN.v2",
+  ],
+  spancat: ["spacy.SpanCategorizer.v2"],
+  ner: ["spacy.TransitionBasedParser.v2"],
+  tagger: ["spacy.Tagger.v2"],
+  morphologizer: ["spacy.TransitionBasedParser.v2"],
+  senter: ["spacy.SentenceRecognizer.v1"],
+  edit_tree_lemmatizer: ["spacy.EditTreeLemmatizer.v2"],
+  dependency_parser: ["spacy.TransitionBasedParser.v2"],
+  entity_linker: ["spacy.EntityLinker.v2"],
+  tok2vec_pretrain: ["spacy.PretrainCharacters.v1", "spacy.PretrainVectors.v1"],
+  transformer_finetune: ["spacy-transformers.TransformerModel.v3"],
+};
+
 const EXAMPLE_TYPES = [
-  { key: "example", label: "Normale Beispiele (examples)" },
-  { key: "negative", label: "Negative Beispiele (nicht-Entität)" },
-  { key: "contrastive", label: "Kontrastive Beispiele" },
-  { key: "pair", label: "Tripel / Paare (subj—pred—obj)" },
+  { key: "example", label: "Normal examples (examples)" },
+  { key: "negative", label: "Negative examples (non-entity)" },
+  { key: "contrastive", label: "Contrastive examples" },
+  { key: "pair", label: "Triplets / pairs (subj—pred—obj)" },
 ];
+
+/**
+ * Heuristic scores per spaCy textcat architecture (0-10), from the spaCy
+ * architecture docs and community benchmarks — not measured here. Used by
+ * the architecture hover cards in the "Data Output Settings" section.
+ */
+const ARCH_META: Record<string, {
+  principle: string;
+  tok2vec: string;
+  train: number;
+  infer: number;
+  quality: number;
+  multilabel: string;
+}> = {
+  "spacy.TextCatBOW.v3": {
+    principle: "N-gram hashing (up to n=5) + linear layer; no tok2vec needed",
+    tok2vec: "not needed (own BoW encoder)",
+    train: 10,
+    infer: 10,
+    quality: 4,
+    multilabel: "ok, besonders bei sehr vielen Klassen"
+
+
+  },
+  "spacy.TextCatReduce.v1": {
+    principle: "Tok2Vec → Pooling (first/max/mean, kombinierbar) → Softmax; Verallgemeinerung von TextCatCNN",
+    tok2vec: "Komponente 'tok2vec' in der Pipeline",
+    train: 7,
+    infer: 8,
+    quality: 7,
+    multilabel: "good",
+  },
+  "spacy.TextCatEnsemble.v2": {
+    principle: "Linear (TextCatBOW.v3) + neuronales Netz (Tok2Vec → Attention) — zwei Submodelle, kombiniert",
+    tok2vec: "Komponente 'tok2vec' in der Pipeline",
+    train: 4,
+    infer: 7,
+    quality: 9,
+    multilabel: "sehr gut",
+  },
+  "spacy.TextCatParametricAttention.v1": {
+    principle: "Tok2Vec → parametrische Attention (gewichtet relevante Tokens) → MLP → Softmax",
+    tok2vec: "Komponente 'tok2vec' in der Pipeline",
+    train: 5,
+    infer: 7,
+    quality: 8,
+    multilabel: "gut (best mit Transformer)",
+  },
+  "spacy.TextCatCNN.v2": {
+    principle: "Tok2Vec → CNN-Fenster → Softmax; deprecated zugunsten TextCatReduce",
+    tok2vec: "Komponente 'tok2vec' in der Pipeline",
+    train: 6,
+    infer: 8,
+    quality: 6,
+    multilabel: "moderate",
+  },
+};
 
 type SortKey = "name" | "status" | "session" | "updated_at";
 
@@ -388,14 +489,27 @@ type RunConfig = {
   chunkMaxChars: number;
   chunkOverlap: number;
   chunkLabel: string;
+  ppWhitespace: boolean;
+  ppUnicode: boolean;
+  ppStripMarkup: boolean;
+  ppLowercase: boolean;
+  ppRedactPii: boolean;
+  ppDedup: boolean;
+  ppMinLen: number;
+  ppMaxLen: number;
   exampleTypes: string[];
   providerId: string;
   instruction: string;
   aiLabels: string;
+  labelPrompt: string;
+  strictLabels: boolean;
   aiLimit: number;
   modelOverride: string;
   reviewRequired: boolean;
   reviewPerType: boolean;
+  targetComponent: string;
+  targetMode: string;
+  targetArchitecture: string;
 };
 
 const DEFAULT_CONFIG: RunConfig = {
@@ -405,30 +519,71 @@ const DEFAULT_CONFIG: RunConfig = {
   chunkMaxChars: 600,
   chunkOverlap: 0,
   chunkLabel: "imported-chunk",
+  ppWhitespace: false,
+  ppUnicode: false,
+  ppStripMarkup: false,
+  ppLowercase: false,
+  ppRedactPii: false,
+  ppDedup: false,
+  ppMinLen: 0,
+  ppMaxLen: 0,
   exampleTypes: ["example", "pair"],
   providerId: "",
   instruction: "",
   aiLabels: "",
+  labelPrompt: "",
+  strictLabels: true,
   aiLimit: 0,
   modelOverride: "",
   reviewRequired: true,
   reviewPerType: false,
+  targetComponent: "",
+  targetMode: "single_label",
+  targetArchitecture: "",
 };
+
+/** Multi-Label ist eine textcat-Eigenschaft (exclusive_classes=false) — eine
+ * einzige Quelle der Wahrheit für Gate, Badges und den LLM-Kontext. */
+const isMultiLabel = (c: { targetComponent: string; targetMode: string }) =>
+  c.targetComponent === "textcat" && c.targetMode === "multi_label";
+
+/** Antwort des /check-vocabulary-Endpunkts (deterministisch, kein LLM). */
+type VocabCheckResult = {
+  field: string;
+  vocabulary: string[];
+  matched: string[];
+  missing_from_suggestions: string[];
+  unknown_in_suggestions: string[];
+};
+
 
 function stagesFromConfig(c: RunConfig): DataRunStage[] {
   const stages: DataRunStage[] = [];
   if (c.sourceId) {
     stages.push({ kind: "structured_import", config: { source_id: c.sourceId, label_overrides: {} } });
   }
-  if (c.useChunk && c.sourceId) {
+  // The preprocessing/checking stage runs for every run with a source:
+  // `chunk: false` imports the whole (transformed) document as ONE item
+  // when no earlier stage produced items (plain text without mapping);
+  // the backend skips when a previous stage already imported (no doubles).
+  if (c.sourceId) {
     stages.push({
       kind: "chunk",
       config: {
         source_id: c.sourceId,
+        chunk: c.useChunk,
         strategy: c.chunkStrategy,
         max_chars: c.chunkMaxChars,
         overlap: c.chunkOverlap,
         label: c.chunkLabel,
+        normalize_whitespace: c.ppWhitespace,
+        normalize_unicode: c.ppUnicode,
+        strip_markup: c.ppStripMarkup,
+        lowercase: c.ppLowercase,
+        redact_pii: c.ppRedactPii,
+        dedup: c.ppDedup,
+        min_len: c.ppMinLen,
+        max_len: c.ppMaxLen,
       },
     });
   }
@@ -437,11 +592,23 @@ function stagesFromConfig(c: RunConfig): DataRunStage[] {
       kind: "ai_annotate",
       config: {
         provider_id: c.providerId,
+        // The annotate stage reads the mapping itself: prompt placeholders
+        // ({text_field}, {label_field}) render from it before the call.
+        source_id: c.sourceId || undefined,
+        // Multi-label: the annotator assigns every applicable label
+        // ({"labels": [...]}) instead of exactly one.
+        multi_label: isMultiLabel(c),
         instruction: c.instruction,
         labels: c.aiLabels
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean),
+        // Prompt + Beispiele aus der Label-Strategie (Karte 4) — fließt in
+        // die Annotate-Instruction ein, damit konkrete Beispiele Stage 4
+        // tatsächlich erreichen.
+        label_analysis_prompt: c.labelPrompt || undefined,
+        // Deterministischen Vokabular-Check als Wahl lassen (Standard: an).
+        strict_labels: c.strictLabels,
         kinds: c.exampleTypes,
         limit: c.aiLimit,
         model: c.modelOverride || undefined,
@@ -458,7 +625,19 @@ function stagesFromConfig(c: RunConfig): DataRunStage[] {
     headByName.set(name, [...(headByName.get(name) ?? []), t.key]);
   }
   const heads = [...headByName.entries()].map(([name, kinds]) => ({ name, kinds }));
-  stages.push({ kind: "export", config: { heads } });
+  // Export runs always last; heads follow the chosen example types.
+  // With a target schema the export stage derives its artifacts from the
+  // schema instead (Variante A: one schema per run).
+  const exportConfig = c.targetComponent
+    ? {
+        target_schema: {
+          component: c.targetComponent,
+          architecture: c.targetArchitecture || undefined,
+          options: { mode: c.targetMode },
+        },
+      }
+    : { heads };
+  stages.push({ kind: "export", config: exportConfig });
   return stages;
 }
 
@@ -469,29 +648,197 @@ function configFromStages(stages: DataRunStage[]): RunConfig {
     if (stage.kind === "structured_import" || stage.kind === "ssot_import") {
       c.sourceId = String(cfg.source_id ?? "");
     } else if (stage.kind === "chunk") {
-      c.useChunk = true;
+      c.useChunk = cfg.chunk === undefined ? true : Boolean(cfg.chunk);
       c.chunkStrategy = String(cfg.strategy ?? "paragraph");
       c.chunkMaxChars = Number(cfg.max_chars ?? 600);
       c.chunkOverlap = Number(cfg.overlap ?? 0);
       c.chunkLabel = String(cfg.label ?? "imported-chunk");
+      if (cfg.normalize_whitespace !== undefined) c.ppWhitespace = Boolean(cfg.normalize_whitespace);
+      if (cfg.normalize_unicode !== undefined) c.ppUnicode = Boolean(cfg.normalize_unicode);
+      if (cfg.strip_markup !== undefined) c.ppStripMarkup = Boolean(cfg.strip_markup);
+      if (cfg.lowercase !== undefined) c.ppLowercase = Boolean(cfg.lowercase);
+      if (cfg.redact_pii !== undefined) c.ppRedactPii = Boolean(cfg.redact_pii);
+      if (cfg.dedup !== undefined) c.ppDedup = Boolean(cfg.dedup);
+      if (cfg.min_len !== undefined) c.ppMinLen = Number(cfg.min_len);
+      if (cfg.max_len !== undefined) c.ppMaxLen = Number(cfg.max_len);
     } else if (stage.kind === "ai_annotate") {
       c.providerId = String(cfg.provider_id ?? "");
       c.instruction = String(cfg.instruction ?? "");
       c.aiLabels = Array.isArray(cfg.labels) ? cfg.labels.join(", ") : "";
+      c.labelPrompt = String(cfg.label_analysis_prompt ?? "");
+      c.strictLabels = cfg.strict_labels === undefined ? true : Boolean(cfg.strict_labels);
       c.exampleTypes = Array.isArray(cfg.kinds) && cfg.kinds.length ? (cfg.kinds as string[]) : c.exampleTypes;
       c.aiLimit = Number(cfg.limit ?? 0);
       const review = cfg.review as { required?: boolean; per_type?: boolean } | undefined;
       c.reviewRequired = review?.required ?? true;
       c.reviewPerType = review?.per_type ?? false;
+    } else if (stage.kind === "export") {
+      const t = cfg.target_schema as
+        | { component?: string; architecture?: string; options?: { mode?: string } }
+        | undefined;
+      if (t?.component) {
+        c.targetComponent = String(t.component);
+        c.targetArchitecture = String(t.architecture ?? "");
+        c.targetMode = String(t.options?.mode ?? "single_label");
+      }
     }
   }
   return c;
 }
 
+
 const DEFAULT_PROMPT =
-  "Klassifiziere jeden Text in genau eines der erlaubten Labels.\n\nErlaubte Labels:\n{labels}\n\nText:\n{text}\n\nAntworte NUR mit einem JSON-Objekt: {\"label\": \"<label>\", \"reasoning\": \"ein kurzer Satz\"}";
+  "Classify the text ({text_field}) into exactly one of the allowed labels ({labels}).\nIf none of the labels fits, choose the closest match and say so in the reasoning.\n\nText: {text}";
+
+/** Architecture dropdown with per-architecture hover cards (scores, principle,
+ * tok2vec requirement). Custom select — the native <select> cannot render
+ * HTML cards on hover. Outside click / Escape closes; hover (and focus)
+ * opens the card via CSS. */
+function ArchDropdown({ value, options, onChange }: {
+  value: string;
+  options: string[];
+  meta: typeof ARCH_META;
+  onChange: (value: string) => void;
+}) {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  // Hover-Karte zur Seite kippen, wenn rechts der Viewport-Lauf nicht reicht.
+  const [cardLeft, setCardLeft] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onDown);
+    return () => document.removeEventListener("pointerdown", onDown);
+  }, [open]);
+
+  const current = value || "— choose architecture (hard-coded) —";
+  return (
+    <div className="arch-wrap" ref={wrapRef}>
+      <button
+        className="select arch-trigger"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        title="spaCy-Architektur — Hover zeigt Details (Scores sind Heuristik)"
+        onClick={() => setOpen((o) => !o)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") setOpen(false);
+        }}
+        style={{ width: 380, textAlign: "left" }}
+      >
+        {current}
+      </button>
+      {open && (
+        <div className="arch-menu" role="listbox">
+          <button
+            className={value === "" ? "arch-item is-selected" : "arch-item"}
+            role="option"
+            aria-selected={value === ""}
+            onClick={() => {
+              onChange("");
+              setOpen(false);
+            }}
+          >
+            <span>— choose architecture (hard-coded) —</span>
+          </button>
+          {options.map((a) => {
+            const m = ARCH_META[a];
+            return (
+              <div key={a} className={`arch-item-wrap${cardLeft ? " arch-flip-left" : ""}`} onMouseEnter={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect();
+                  setCardLeft(window.innerWidth - r.right < 340);
+                }}>
+                <button
+                  className={value === a ? "arch-item is-selected" : "arch-item"}
+                  role="option"
+                  aria-selected={value === a}
+                  onClick={() => {
+                    onChange(a);
+                    setOpen(false);
+                  }}
+                >
+                  <span className="arch-item-name">{a}</span>
+                  {m && (
+                    <span className="arch-item-scores">
+                      <span title="Training speed (heuristic)">T: {m.train}</span>
+                      <span title="Inference speed (heuristic)">I: {m.infer}</span>
+                      <span title="Quality (heuristic)">Q: {m.quality}</span>
+                    </span>
+                  )}
+                </button>
+                {m && (
+                  <div className="arch-card" role="tooltip">
+                    <b>{a}</b>
+                    <dl>
+                      <dt>Principle</dt>
+                      <dd>{m.principle}</dd>
+                      <dt>Training speed</dt>
+                      <dd><ScoreBar score={m.train} /></dd>
+                      <dt>Inference speed</dt>
+                      <dd><ScoreBar score={m.infer} /></dd>
+                      <dt>Quality</dt>
+                      <dd><ScoreBar score={m.quality} /></dd>
+                      <dt>Multi-label fit</dt>
+                      <dd>{m.multilabel}</dd>
+                      <dt>Needs</dt>
+                      <dd>{m.tok2vec}</dd>
+                    </dl>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Horizontal 0-10 score bar for the architecture hover cards. */
+function ScoreBar({ score }: { score: number }) {
+  return (
+    <span className="score-bar" aria-label={`${score} von 10`}>
+      <span className="score-bar-fill" style={{ width: `${score * 10}%` }} />
+      <span className="score-bar-text">{score}/10</span>
+    </span>
+  );
+}
 
 export default function DataRuns() {
+  // Section 2: convert non-JSON uploads (xlsx/xls/csv/txt) into a canonical
+  // JSON source and select it as the run source.
+  const [convertBusy, setConvertBusy] = useState(false);
+  const convertFile = async (file: File) => {
+    setConvertBusy(true);
+    try {
+      const buf = await file.arrayBuffer();
+      let binary = "";
+      const bytes = new Uint8Array(buf);
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+      }
+      const res = await fetch("/api/sources/convert", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: file.name, content_base64: btoa(binary) }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const doc = await res.json();
+      setSources((prev) => [...prev, doc]);
+      updateAndPersist("sourceId", doc.id);
+      setActionNote(`Konvertiert: ${doc.name}`);
+    } catch (e) {
+      setError(`Konvertierung fehlgeschlagen: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setConvertBusy(false);
+    }
+  };
+
   const { runId } = useParams<{ runId?: string }>();
   const navigate = useNavigate();
   const [runs, setRuns] = useState<DataRun[]>([]);
@@ -509,11 +856,343 @@ export default function DataRuns() {
   const [newRunName, setNewRunName] = useState("");
   const [newRunSession, setNewRunSession] = useState("");
   const [cfg, setCfg] = useState<RunConfig>(DEFAULT_CONFIG);
-  const set = <K extends keyof RunConfig>(key: K, value: RunConfig[K]) =>
-    setCfg((prev) => ({ ...prev, [key]: value }));
+  /** Always-fresh mirror of cfg — persist snapshots must never read a stale
+   * render closure (rapid checkbox toggles would silently revert each other). */
+  const cfgRef = useRef<RunConfig>(cfg);
+  useEffect(() => {
+    cfgRef.current = cfg;
+  }, [cfg]);
+  const set = <K extends keyof RunConfig>(key: K, value: RunConfig[K]) => {
+    cfgRef.current = { ...cfgRef.current, [key]: value };
+    setCfg(cfgRef.current);
+  };
 
   const detail = useMemo(() => runs.find((r) => r.id === runId) ?? null, [runs, runId]);
   const [actionNote, setActionNote] = useState("");
+
+  // Import field mapping (step 1): which source field acts as text/label.
+  const [mapping, setMapping] = useState<{ text: string; label: string; spans: string; passthrough: string }>({
+    text: "",
+    label: "",
+    spans: "",
+    passthrough: "",
+  });
+  const [mappingNote, setMappingNote] = useState("");
+
+  const loadMapping = useCallback((sourceId: string) => {
+    if (!sourceId) return;
+    fetch(`/api/imports/${sourceId}/mapping`)
+      .then((r) => r.json())
+      .then((m) => {
+        setMapping({
+          text: m?.text ?? "",
+          label: m?.label ?? "",
+          spans: m?.spans ?? m?.roles?.spans ?? "",
+          passthrough: (m?.passthrough ?? []).join(", "),
+        });
+      })
+      .catch(() => {});
+  }, []);
+  useEffect(() => {
+    loadMapping(cfg.sourceId);
+  }, [cfg.sourceId, loadMapping]);
+
+  // Prompt Library (Data → Prompt Library, scope=user): Select-Liste in der
+  // Label-Analyse. Leichtes Polling, damit Änderungen auf der Library-Seite
+  // hier ankommen, ohne einen zweiten Event-Mechanismus.
+  useEffect(() => {
+    let active = true;
+    const load = () =>
+      fetch("/api/prompts?scope=user")
+        .then((r) => (r.ok ? r.json() : { prompts: [] }))
+        .then((d: { prompts: Array<{ id: string; name: string; content: string }> }) => {
+          if (active && Array.isArray(d.prompts)) setUserPrompts(d.prompts);
+        })
+        .catch(() => {});
+    load();
+    const timer = window.setInterval(load, 15000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  // Suggest mapping: fields the heuristic filled in (marked with .is-suggested
+  // until edited) plus a backup for Revert.
+  const [mappingBackup, setMappingBackup] = useState<{ text: string; label: string; spans: string; passthrough: string } | null>(null);
+  const [suggestedFields, setSuggestedFields] = useState<Set<string>>(new Set());
+  const [suggestBusy, setSuggestBusy] = useState(false);
+
+  const suggestMapping = async () => {
+    if (!cfg.sourceId || suggestBusy) return;
+    setSuggestBusy(true);
+    try {
+      const res = await fetch(`/api/imports/${cfg.sourceId}/suggest`);
+      const s = await res.json();
+      setMappingBackup({ ...mapping });
+      const filled = new Set<string>();
+      setMapping((m) => {
+        const next = { ...m };
+        if (s?.text != null && s.text !== m.text) { next.text = String(s.text); filled.add("text"); }
+        if (s?.label != null && s.label !== m.label) { next.label = String(s.label); filled.add("label"); }
+        return next;
+      });
+      setSuggestedFields(filled);
+      setMappingNote(
+        filled.size > 0
+          ? "Suggested mapping applied — review before saving."
+          : "No suggestion — the source sample gave no field hints.",
+      );
+    } catch {
+      setMappingNote("Suggestion failed.");
+    } finally {
+      setSuggestBusy(false);
+    }
+  };
+
+  const revertMapping = () => {
+    if (!mappingBackup) return;
+    setMapping(mappingBackup);
+    setMappingBackup(null);
+    setSuggestedFields(new Set());
+    setMappingNote("Previous mapping restored.");
+  };
+
+  const saveMapping = async () => {
+    if (!cfg.sourceId || !mapping.text.trim()) return;
+    const payload = {
+      text: mapping.text.trim(),
+      label: mapping.label.trim() || null,
+      spans: mapping.spans.trim() || null,
+      passthrough: mapping.passthrough.split(",").map((s) => s.trim()).filter(Boolean),
+    };
+    const res = await fetch(`/api/imports/${cfg.sourceId}/mapping`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    setMappingNote(res.ok ? "Mapping saved — applies to all runs of this source." : `Saving failed (${res.status}).`);
+  };
+
+  // How the label vocabulary is chosen: deterministic (inferred from the
+  // imported dataset — aiLabels stays empty), manual (user types labels) or
+  // LLM-assisted (proposals from the source sample, user accepts/eits).
+  const [labelMode, setLabelMode] = useState<"deterministisch" | "manuell" | "llm">("deterministisch");
+  // User-Prompts aus der Bibliothek (Data → Prompt Library, scope=user).
+  const [userPrompts, setUserPrompts] = useState<Array<{ id: string; name: string; content: string }>>([]);
+  const [labelProposals, setLabelProposals] = useState<Array<{ label: string; description?: string }>>([]);
+  const [rawProposal, setRawProposal] = useState("");
+  const [labelBusy, setLabelBusy] = useState(false);
+  // Deterministischer Vokabular-Check: Ergebnis + Auswahl-Checkboxen.
+  const [vocabCheck, setVocabCheck] = useState<VocabCheckResult | null>(null);
+  const [vocabBusy, setVocabBusy] = useState(false);
+  const [vocabApply, setVocabApply] = useState<{
+    addMissing: Record<string, boolean>;
+    dropUnknown: Record<string, boolean>;
+    /** proposed label -> target file label, or null = ausschließen */
+    mapping: Record<string, string | null>;
+  } | null>(null);
+  const [vocabMapBusy, setVocabMapBusy] = useState(false);
+  // The suggestions call is chat turn 1/2 of the label chat: seed = prompt +
+  // raw answer, so the chat keeps the same conversation going afterwards.
+  const [labelChatSeed, setLabelChatSeed] = useState<{
+    n: number; userText: string; assistantText: string;
+  } | null>(null);
+
+  const fetchLabelProposals = async () => {
+    if (!cfg.sourceId || !cfg.providerId) return;
+    setLabelBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/imports/${cfg.sourceId}/suggest-labels`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          user_prompt: cfg.labelPrompt,
+          provider_id: cfg.providerId,
+          context: {
+            run_id: runId ?? "",
+            target_component: cfg.targetComponent,
+            label_field: mapping.label || "",
+            text_field: mapping.text || "",
+            reference_fields: mapping.passthrough.split(",").map((s) => s.trim()).filter(Boolean),
+            // Effektiver Modus: single_label, wenn das Ziel nicht textcat ist —
+            // nur so versteht das LLM denselben Zustand wie der Annotator.
+            target_mode: isMultiLabel(cfg) ? "multi_label" : "single_label",
+            example_types: cfg.exampleTypes,
+          },
+        }),
+      });
+      if (!res.ok) {
+        const detail = await res.json().catch(() => null);
+        throw new Error(detail?.detail || detail?.error || `HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      setLabelProposals(Array.isArray(data.labels) ? data.labels : []);
+      setRawProposal(typeof data.raw === "string" ? data.raw : "");
+      // Seed the label chat with this call as turns 1/2 so further messages
+      // continue the same conversation.
+      setLabelChatSeed((prev) => ({
+        n: (prev?.n ?? 0) + 1,
+        userText: [
+          "[Label-Analyse-Call]",
+          `Ziel: ${cfg.targetComponent || "(offen)"} (${cfg.targetMode || "?"}) · Example types: ${cfg.exampleTypes.join(", ")}`,
+          `Multi-Label: ${isMultiLabel(cfg) ? "aktiv (textcat)" : "inaktiv (nur textcat)"}`,
+          `Label-Vokabular: ${cfg.aiLabels.trim() || "(noch leer)"}`,
+          `User prompt: ${cfg.labelPrompt.trim() || "(kein zusätzlicher Prompt — nur Sample + Kontext)"}`,
+        ].join("\n"),
+        assistantText: typeof data.raw === "string" ? data.raw : JSON.stringify(data.labels ?? []),
+      }));
+      setActionNote(`Label suggestions loaded (${data.labels?.length ?? 0} proposal(s), ${data.sampled_rows ?? 0} sample rows)`);
+      // Auto-Check: Suggestions sofort gegen das Quell-Vokabular stellen.
+      void runVocabCheck((Array.isArray(data.labels) ? data.labels : []).map((p: { label: string }) => p.label));
+    } catch (e) {
+      setError(`Label suggestions failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setLabelBusy(false);
+    }
+  };
+
+  const acceptLabelProposals = () => {
+    const accepted = labelProposals.map((p) => p.label).filter(Boolean);
+    if (accepted.length) updateAndPersist("aiLabels", accepted.join(", "));
+  };
+
+  /** Deterministischer Check: Suggestions gegen das Vokabular der Quelle. */
+  const runVocabCheck = async (labels: string[]) => {
+    if (!cfg.sourceId || vocabBusy) return;
+    setVocabBusy(true);
+    try {
+      const res = await fetch(`/api/sources/${cfg.sourceId}/check-vocabulary`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ labels }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data: VocabCheckResult = await res.json();
+      setVocabCheck(data);
+      // Checkboxen: fehlende vorselektiert (übernehmen); unbekannte default: ausschließen.
+      setVocabApply({
+        addMissing: Object.fromEntries(data.missing_from_suggestions.map((l) => [l, true])),
+        dropUnknown: Object.fromEntries(data.unknown_in_suggestions.map((l) => [l, true])),
+        mapping: Object.fromEntries(data.unknown_in_suggestions.map((l) => [l, null])),
+      });
+    } catch {
+      setVocabCheck(null);
+      setVocabApply(null);
+    } finally {
+      setVocabBusy(false);
+    }
+  };
+
+  /** Übernimmt die angekreuzten Diff-Aktionen ins Label-Feld UND in die sichtbare Vorschlagsliste. */
+  const applyVocabActions = () => {
+    if (!vocabApply || !vocabCheck) return;
+    const current = cfg.aiLabels.split(",").map((s) => s.trim()).filter(Boolean);
+    const add: string[] = [];
+    for (const [label, on] of Object.entries(vocabApply.addMissing)) {
+      if (on && !current.includes(label)) add.push(label);
+    }
+    let next = [...current, ...add];
+    // LLM/manual mapping: proposed -> file label (or null = drop)
+    for (const [proposed, target] of Object.entries(vocabApply.mapping)) {
+      if (target) next = next.map((l) => (l === proposed ? target : l));
+    }
+    next = next.filter(
+      (l) => !vocabApply.dropUnknown[l] && vocabApply.mapping[l] !== null,
+    );
+    updateAndPersist("aiLabels", [...new Set(next)].join(", "));
+    // visible proposals: drop unknowns, apply mapping, append missing
+    let proposals = labelProposals.filter(
+      (p) => !vocabApply.dropUnknown[p.label] && vocabApply.mapping[p.label] !== null,
+    );
+    proposals = proposals.map((p) => {
+      const t = vocabApply.mapping[p.label];
+      return t ? { ...p, label: t } : p;
+    });
+    const existing = new Set(proposals.map((p) => p.label));
+    for (const [label, on] of Object.entries(vocabApply.addMissing)) {
+      if (on && !existing.has(label)) proposals.push({ label, description: "" });
+    }
+    setLabelProposals(proposals);
+    const nAdd = Object.values(vocabApply.addMissing).filter(Boolean).length;
+    const nMap = Object.values(vocabApply.mapping).filter((t) => !!t).length;
+    const nDrop = Object.values(vocabApply.mapping).filter((t) => t === null).length;
+    setActionNote(
+      `Vokabular übernommen: ${nAdd} ergänzt, ${nMap} zugeordnet, ${nDrop} ausgeschlossen`,
+    );
+  };
+
+  /** LLM-Abgleich: das Modell mappt Vorschläge auf das Datei-Vokabular. */
+  const llmMapVocab = async () => {
+    if (!vocabCheck || vocabMapBusy) return;
+    setVocabMapBusy(true);
+    try {
+      const res = await fetch(`/api/imports/${cfg.sourceId}/map-labels`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider_id: cfg.providerId,
+          suggestions: labelProposals.map((p) => p.label),
+          vocabulary: vocabCheck.vocabulary,
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const mapping: Record<string, string | null> = {};
+      for (const m of Array.isArray(data.mapping) ? data.mapping : []) {
+        if (m && typeof m.proposed === "string") {
+          mapping[m.proposed] = m.action === "map" && typeof m.target === "string" ? m.target : null;
+        }
+      }
+      setVocabApply((prev) =>
+        prev
+          ? {
+              ...prev,
+              mapping: { ...prev.mapping, ...mapping },
+              dropUnknown: Object.fromEntries(
+                Object.keys(mapping).map((k) => [k, mapping[k] === null]),
+              ),
+            }
+          : prev,
+      );
+      setActionNote("LLM-Abgleich geladen — Zuordnungen prüfen, dann übernehmen.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setVocabMapBusy(false);
+    }
+  };
+
+  /** Push an (edited) chat reply back into the panel's fixed artifacts. */
+  const refineFromChat = (text: string) => {
+    setRawProposal(text);
+    try {
+      const start = text.indexOf("{");
+      const end = text.lastIndexOf("}");
+      if (start >= 0 && end > start) {
+        const parsed = JSON.parse(text.slice(start, end + 1)) as {
+          labels?: Array<{ label?: unknown; description?: unknown }>;
+        };
+        if (Array.isArray(parsed.labels)) {
+          setLabelProposals(
+            parsed.labels
+              .filter((l) => l && typeof l.label === "string" && l.label.trim())
+              .map((l) => ({
+                label: String(l.label).trim(),
+                ...(typeof l.description === "string" && l.description.trim()
+                  ? { description: l.description.trim() }
+                  : {}),
+              })),
+          );
+        }
+      }
+    } catch {
+      /* no JSON in reply — keep raw only, suggestions unchanged */
+    }
+    setActionNote("Roh-Proposal aus dem Label-Chat übernommen.");
+  };
+
 
   /** Plain-text rendering of the stored run results (same as the log window). */
   const logText = (): string => {
@@ -529,24 +1208,71 @@ export default function DataRuns() {
   /** Copy the rendered log text. */
   const copyLog = async () => {
     await navigator.clipboard.writeText(logText());
-    setActionNote("Protokoll in die Zwischenablage kopiert.");
+    setActionNote("Log copied to clipboard.");
   };
 
-  /** Stratified train/dev split over approved items (workbench conversion). */
-  const runSplitConversion = async (devRatio: number) => {
-    if (!detail?.dataset_id) return;
+  /** Split + export bundle: assign the stratified train/dev split over the
+   *  approved items, then write the export folder (training files, inputs,
+   *  config, logs, README) and show its path. */
+  const [bundlePath, setBundlePath] = useState("");
+  const [splitBusy, setSplitBusy] = useState(false);
+  /** Run dashboard collapsed/expanded (default: expanded). */
+  const [dashOpen, setDashOpen] = useState(true);
+  const bundleResult = (detail?.results?.export_bundle ?? null) as
+    | { folder_path?: string; train?: number; dev?: number }
+    | null;
+
+  /** Open the export bundle folder in the OS file manager. */
+  const revealBundle = async () => {
+    if (!bundleResult?.folder_path) return;
     try {
-      const res = await fetch(`/api/datasets/${detail.dataset_id}/conversions`, {
+      await fetch("/api/system/reveal", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dev_ratio: devRatio }),
+        body: JSON.stringify({ path: bundleResult.folder_path }),
       });
-      if (!res.ok) throw new Error(`conversion failed (${res.status})`);
-      const job = (await res.json()) as { stats?: Record<string, unknown> };
-      setActionNote(`Split erzeugt: ${JSON.stringify(job.stats ?? {})}`);
+      setActionNote(`Bundle folder: ${bundleResult.folder_path}`);
+    } catch {
+      setActionNote("Bundle folder could not be opened.");
+    }
+  };
+  const runSplitBundle = async (devRatio: number) => {
+    if (!detail?.id) return;
+    setSplitBusy(true);
+    try {
+      const res = await fetch(`/api/data-runs/${detail.id}/export-bundle`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dev_ratio: devRatio, version: detail.version ?? 1 }),
+      });
+      if (!res.ok) throw new Error(`export bundle failed (${res.status})`);
+      const out = (await res.json()) as {
+        folder_path?: string;
+        train?: number;
+        dev?: number;
+        docbin?: string;
+      };
+      setBundlePath(out.folder_path ?? "");
+      setActionNote(
+        `Export bundle created: ${out.train ?? 0} train / ${out.dev ?? 0} dev — ${out.docbin ?? ""}`,
+      );
       await refresh();
     } catch (err) {
-      setActionNote(`Split fehlgeschlagen: ${err instanceof Error ? err.message : err}`);
+      setActionNote(`Export bundle failed: ${err instanceof Error ? err.message : err}`);
+    } finally {
+      setSplitBusy(false);
+    }
+  };
+
+  /** Persist a new run version (PUT; minimum 1). */
+  const saveRunVersion = async (value: number) => {
+    if (!detail) return;
+    const v = Math.max(1, Math.round(value));
+    try {
+      await api.updateDataRun(detail.id, { version: v });
+      await refresh();
+    } catch (err) {
+      setActionNote(`Version could not be saved: ${err instanceof Error ? err.message : err}`);
     }
   };
 
@@ -561,9 +1287,9 @@ export default function DataRuns() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ path: data.path }),
       });
-      setActionNote(`Protokolldatei: ${data.path}`);
+      setActionNote(`Log file: ${data.path}`);
     } catch {
-      setActionNote("Protokolldatei konnte nicht erzeugt/geöffnet werden.");
+      setActionNote("Log file could not be created/opened.");
     }
   };
 
@@ -574,7 +1300,7 @@ export default function DataRuns() {
       const res = await fetch(`/api/data-runs/${detail.id}/log-file`);
       const data = (await res.json()) as { path: string };
       await navigator.clipboard.writeText(data.path);
-      setActionNote(`Pfad kopiert: ${data.path}`);
+      setActionNote(`Path copied: ${data.path}`);
     } catch {
       setActionNote("Pfad konnte nicht ermittelt werden.");
     }
@@ -594,13 +1320,57 @@ export default function DataRuns() {
       .catch(() => {});
   }, [detail?.dataset_id, detail?.updated_at, detail?.status]);
 
-  /** Resolve an artifact path server-side, then copy it to the clipboard. */
+  // Installed spaCy (via /api/assistant/spacy-status) plus the min-version
+  // table from the schema catalog — basis for the probe warning in step 3.
+  const [spacyVersion, setSpacyVersion] = useState<string | null>(null);
+  const [minVersions, setMinVersions] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    fetch("/api/spacy-schemas")
+      .then((r) => r.json())
+      .then((d) => {
+        const map: Record<string, string> = {};
+        for (const m of d?.min_versions ?? []) map[m.architecture] = m.min_spacy;
+        setMinVersions(map);
+      })
+      .catch(() => {});
+    fetch("/api/assistant/spacy-status")
+      .then((r) => r.json())
+      .then((d) => setSpacyVersion(d?.spacy_version ?? null))
+      .catch(() => setSpacyVersion(null));
+  }, []);
+
+  /** Compare two dotted version strings; negative when a < b. */
+  const versionCmp = (a: string, b: string): number => {
+    const pa = a.split(".").map(Number);
+    const pb = b.split(".").map(Number);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+      const va = pa[i] ?? 0;
+      const vb = pb[i] ?? 0;
+      if (va !== vb) return va < vb ? -1 : 1;
+    }
+    return 0;
+  };
+
+  /** Probe warning for the selected architecture, "" when none applies. */
+  const archWarning = ((): string => {
+    if (!cfg.targetArchitecture || !cfg.targetComponent) return "";
+    const min = minVersions[cfg.targetArchitecture];
+    if (!min) return "";
+    if (spacyVersion === null) {
+      return `spaCy environment not reachable — architecture ${cfg.targetArchitecture} requires spaCy >= ${min}.`;
+    }
+    return versionCmp(spacyVersion, min) < 0
+      ? `The installed spaCy version ${spacyVersion} is older than ${min} — ${cfg.targetArchitecture} is probably unavailable in this environment.`
+      : "";
+  })();
   const copyArtifactPath = async (datasetId: string, head: string) => {
+    // Resolve an artifact path server-side, then copy it to the clipboard.
     try {
       const res = await fetch(`/api/datasets/${datasetId}/export/${head}/path`);
       const data = (await res.json()) as { path: string };
       await navigator.clipboard.writeText(data.path);
-      setActionNote(`Pfad kopiert: ${data.path}`);
+      setActionNote(`Path copied: ${data.path}`);
     } catch {
       setActionNote("Pfad konnte nicht ermittelt werden.");
     }
@@ -617,7 +1387,7 @@ export default function DataRuns() {
         body: JSON.stringify({ path: data.path }),
       });
     } catch {
-      setActionNote("Ordner konnte nicht geöffnet werden.");
+      setActionNote("Could not open the folder.");
     }
   };
 
@@ -673,6 +1443,14 @@ export default function DataRuns() {
         if (fileDefaults.max_chars !== undefined) merged.chunkMaxChars = Number(fileDefaults.max_chars);
         if (fileDefaults.overlap !== undefined) merged.chunkOverlap = Number(fileDefaults.overlap);
         if (fileDefaults.label) merged.chunkLabel = String(fileDefaults.label);
+        if (fileDefaults.normalize_whitespace !== undefined) merged.ppWhitespace = Boolean(fileDefaults.normalize_whitespace);
+        if (fileDefaults.normalize_unicode !== undefined) merged.ppUnicode = Boolean(fileDefaults.normalize_unicode);
+        if (fileDefaults.strip_markup !== undefined) merged.ppStripMarkup = Boolean(fileDefaults.strip_markup);
+        if (fileDefaults.lowercase !== undefined) merged.ppLowercase = Boolean(fileDefaults.lowercase);
+        if (fileDefaults.redact_pii !== undefined) merged.ppRedactPii = Boolean(fileDefaults.redact_pii);
+        if (fileDefaults.dedup !== undefined) merged.ppDedup = Boolean(fileDefaults.dedup);
+        if (fileDefaults.min_len !== undefined) merged.ppMinLen = Number(fileDefaults.min_len);
+        if (fileDefaults.max_len !== undefined) merged.ppMaxLen = Number(fileDefaults.max_len);
         if (Array.isArray(fileDefaults.example_types) && (fileDefaults.example_types as string[]).length) {
           merged.exampleTypes = fileDefaults.example_types as string[];
         }
@@ -705,8 +1483,20 @@ export default function DataRuns() {
   // blocks on this — it just writes through).
   const persistStep = useCallback((step: string, payload: Record<string, unknown>) => {
     if (stepLoadTimer.current) window.clearTimeout(stepLoadTimer.current);
-    stepLoadTimer.current = window.setTimeout(() => {
-      api.putStepConfig(step, payload).catch(() => {});
+    stepLoadTimer.current = window.setTimeout(async () => {
+      try {
+        // Merge instead of replace: keys this section does not model (hand
+        // edits, schema-suggested extras) survive a section save (plan DoD 6).
+        const stored = await fetch(`/api/config/${encodeURIComponent(step)}`)
+          .then((r) => r.json())
+          .catch(() => ({} as Record<string, unknown>));
+        await api.putStepConfig(step, { ...(stored ?? {}), ...payload });
+        // Notify open live-config views to refetch now (instead of guessing
+        // a delay — the PUT must land before the view re-reads the file).
+        window.dispatchEvent(new CustomEvent("coach:step-config-saved", { detail: { step } }));
+      } catch {
+        /* keep — the section inputs stay authoritative for their keys */
+      }
     }, 400);
   }, []);
 
@@ -719,14 +1509,27 @@ export default function DataRuns() {
       chunkMaxChars: "preprocessing",
       chunkOverlap: "preprocessing",
       chunkLabel: "preprocessing",
+      ppWhitespace: "preprocessing",
+      ppUnicode: "preprocessing",
+      ppStripMarkup: "preprocessing",
+      ppLowercase: "preprocessing",
+      ppRedactPii: "preprocessing",
+      ppDedup: "preprocessing",
+      ppMinLen: "preprocessing",
+      ppMaxLen: "preprocessing",
       exampleTypes: "output_settings",
       providerId: "processing",
       instruction: "processing",
       aiLabels: "processing",
+      labelPrompt: "processing",
+      strictLabels: "processing",
       aiLimit: "processing",
       modelOverride: "processing",
       reviewRequired: "curation",
       reviewPerType: "curation",
+      targetComponent: "output_settings",
+      targetMode: "output_settings",
+      targetArchitecture: "output_settings",
     };
     const step = mapping[key];
     if (!step) return;
@@ -741,43 +1544,41 @@ export default function DataRuns() {
     if (key === "providerId") snake.provider_id = value;
     if (key === "instruction") snake.instruction = value;
     if (key === "aiLabels") snake.labels = value;
+    if (key === "labelPrompt") snake.label_analysis_prompt = value;
+    if (key === "strictLabels") snake.strict_labels = value;
     if (key === "aiLimit") snake.limit = value;
     if (key === "modelOverride") snake.model = value;
     if (key === "reviewRequired") snake.review_required = value;
     if (key === "reviewPerType") snake.review_per_type = value;
-    if (key === "useChunk" || key === "chunkStrategy") {
+    if (key === "targetComponent" || key === "targetMode" || key === "targetArchitecture") {
+      snake.target_schema = {
+        component: key === "targetComponent" ? value : cfgRef.current.targetComponent,
+        options: { mode: key === "targetMode" ? value : cfgRef.current.targetMode },
+        architecture:
+          key === "targetArchitecture" ? value : cfgRef.current.targetArchitecture || undefined,
+      };
+    }
+    if (
+      key === "useChunk" || key === "chunkStrategy" ||
+      key === "ppWhitespace" || key === "ppUnicode" || key === "ppStripMarkup" ||
+      key === "ppLowercase" || key === "ppRedactPii" || key === "ppDedup" ||
+      key === "ppMinLen" || key === "ppMaxLen"
+    ) {
+      const c = cfgRef.current;
       persistStep("preprocessing", {
-        useChunk: key === "useChunk" ? value : cfg.useChunk,
-        strategy: key === "chunkStrategy" ? value : cfg.chunkStrategy,
+        useChunk: c.useChunk,
+        strategy: c.chunkStrategy,
+        normalize_whitespace: c.ppWhitespace,
+        normalize_unicode: c.ppUnicode,
+        strip_markup: c.ppStripMarkup,
+        lowercase: c.ppLowercase,
+        redact_pii: c.ppRedactPii,
+        dedup: c.ppDedup,
+        min_len: c.ppMinLen,
+        max_len: c.ppMaxLen,
       });
     } else if (step) {
       persistStep(step, snake);
-    }
-  };
-
-  const createSampleCase = async () => {
-    setBusy(true);
-    try {
-      const sample = {
-        name: "beispiel-case-testlabor.json",
-        content: JSON.stringify({
-          entities: {
-            "messgerät": { class: "Material Entity", examples: ["Thermometer Typ K im Labor 3", "Kalibriertes Multimeter auf Werkbank 2"], negative_examples: ["die Idee eines Messgeräts"], contrastive_examples: ["Das Demogerät ist ausgeschaltet, bleibt aber ein Messgerät"] },
-            "kalibrierung": { class: "Process", examples: ["Jährliche Kalibrierung des Multimeters", "Kalibrierung vor jedem Einsatz"], negative_examples: ["die Kalibrier-Erinnerung im Kalender"], contrastive_examples: ["Eine geplante, aber noch nicht durchgeführte Kalibrierung"] },
-          },
-          relations: {
-            "misst": { relation_name: "misst", edge_relation_type: "measures", examples: ["das Multimeter misst Spannung", "Thermometer misst Temperatur im Labor"] },
-          },
-        }, null, 2),
-      };
-      const doc = await api.createSource(sample.name, sample.content);
-      setSources((prev) => [doc as never, ...prev]);
-      updateAndPersist("sourceId", doc.id);
-      setResult("Beispiel-Quelle angelegt und vorausgewählt.");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -803,6 +1604,22 @@ export default function DataRuns() {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+    }
+  };
+
+  /** Duplicate a run (same stages, new name); the copy picks its own target
+   * schema in step 3 — that is the "Variante A" reuse path. */
+  const duplicateRun = async (id: string) => {
+    try {
+      const source = await api.getDataRun(id);
+      const copy = await api.createDataRun(
+        `${source.name} (Kopie)`,
+        source.session_id ?? undefined,
+        Array.isArray(source.stages) ? JSON.parse(JSON.stringify(source.stages)) : [],
+      );
+      navigate(`/training-data/runs/${copy.id}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -881,25 +1698,29 @@ export default function DataRuns() {
       return va < vb ? -dir : va > vb ? dir : 0;
     });
 
-  const sortHeader = (key: SortKey, label: string) => (
-    <th
-      style={{ cursor: "pointer" }}
-      onClick={() => {
-        if (sortKey === key) setSortAsc((v) => !v);
-        else {
-          setSortKey(key);
-          setSortAsc(true);
-        }
-      }}
-    >
-      {label} {sortKey === key ? (sortAsc ? "↑" : "↓") : ""}
-    </th>
-  );
+  const sortHeader = (key: SortKey, label: string) => {
+    const sorted = sortKey === key;
+    return (
+      <th
+        className={`th-sort${sorted ? " is-sorted" : ""}`}
+        aria-sort={sorted ? (sortAsc ? "ascending" : "descending") : undefined}
+        onClick={() => {
+          if (sorted) setSortAsc((v) => !v);
+          else {
+            setSortKey(key);
+            setSortAsc(true);
+          }
+        }}
+      >
+        {label} {sorted ? (sortAsc ? "▲" : "▼") : ""}
+      </th>
+    );
+  };
 
   const sectionCard = (nr: string, title: string, helpId: string, children: React.ReactNode) => (
-    <div className="card" style={{ marginBottom: 14 }}>
-      <h3 style={{ marginTop: 0 }}>
-        <span style={{ color: "var(--accent, #7c6cf0)" }}>{nr}</span> {title}
+    <div className="card">
+      <h3 className="card-title">
+        <span style={{ color: "var(--color-accent)" }}>{nr}</span> {title}
         <HelpBubble helpId={helpId} />
       </h3>
       {children}
@@ -913,18 +1734,38 @@ export default function DataRuns() {
         return { source_id: cfg.sourceId };
       case "preprocessing":
         return {
+          useChunk: cfg.useChunk,
           strategy: cfg.chunkStrategy,
           max_chars: cfg.chunkMaxChars,
           overlap: cfg.chunkOverlap,
           label: cfg.chunkLabel,
+          normalize_whitespace: cfg.ppWhitespace,
+          normalize_unicode: cfg.ppUnicode,
+          strip_markup: cfg.ppStripMarkup,
+          lowercase: cfg.ppLowercase,
+          redact_pii: cfg.ppRedactPii,
+          dedup: cfg.ppDedup,
+          min_len: cfg.ppMinLen,
+          max_len: cfg.ppMaxLen,
         };
-      case "output_settings":
-        return { example_types: cfg.exampleTypes };
+      case "output_settings": {
+        const base: Record<string, unknown> = { example_types: cfg.exampleTypes };
+        if (cfg.targetComponent) {
+          base.target_schema = {
+            component: cfg.targetComponent,
+            options: { mode: cfg.targetMode },
+            architecture: cfg.targetArchitecture || undefined,
+          };
+        }
+        return base;
+      }
       case "processing":
         return {
           provider_id: cfg.providerId,
           instruction: cfg.instruction,
           labels: cfg.aiLabels.split(",").map((s) => s.trim()).filter(Boolean),
+          label_analysis_prompt: cfg.labelPrompt,
+          strict_labels: cfg.strictLabels,
           limit: cfg.aiLimit,
           model: cfg.modelOverride,
         };
@@ -954,6 +1795,15 @@ export default function DataRuns() {
     if (values.max_chars !== undefined) next.chunkMaxChars = Number(values.max_chars);
     if (values.overlap !== undefined) next.chunkOverlap = Number(values.overlap);
     if (values.label !== undefined) next.chunkLabel = String(values.label);
+    if (values.useChunk !== undefined) next.useChunk = Boolean(values.useChunk);
+    if (values.normalize_whitespace !== undefined) next.ppWhitespace = Boolean(values.normalize_whitespace);
+    if (values.normalize_unicode !== undefined) next.ppUnicode = Boolean(values.normalize_unicode);
+    if (values.strip_markup !== undefined) next.ppStripMarkup = Boolean(values.strip_markup);
+    if (values.lowercase !== undefined) next.ppLowercase = Boolean(values.lowercase);
+    if (values.redact_pii !== undefined) next.ppRedactPii = Boolean(values.redact_pii);
+    if (values.dedup !== undefined) next.ppDedup = Boolean(values.dedup);
+    if (values.min_len !== undefined) next.ppMinLen = Number(values.min_len);
+    if (values.max_len !== undefined) next.ppMaxLen = Number(values.max_len);
     if (values.example_types !== undefined) {
       next.exampleTypes = Array.isArray(values.example_types)
         ? (values.example_types as string[])
@@ -970,35 +1820,51 @@ export default function DataRuns() {
         : String(values.labels);
     }
     if (values.limit !== undefined) next.aiLimit = Number(values.limit);
+    if (values.label_analysis_prompt !== undefined) next.labelPrompt = String(values.label_analysis_prompt);
+    if (values.strict_labels !== undefined) next.strictLabels = Boolean(values.strict_labels);
     if (values.model !== undefined) next.modelOverride = String(values.model ?? "");
     if (values.review_required !== undefined) next.reviewRequired = Boolean(values.review_required);
     if (values.review_per_type !== undefined) next.reviewPerType = Boolean(values.review_per_type);
+    if (values.target_schema !== undefined) {
+      const t = values.target_schema as
+        | { component?: string; architecture?: string; options?: { mode?: string } }
+        | null;
+      if (t?.component) {
+        next.targetComponent = String(t.component);
+        next.targetMode = String(t.options?.mode ?? "single_label");
+        next.targetArchitecture = String(t.architecture ?? "");
+      } else {
+        next.targetComponent = "";
+        next.targetMode = "single_label";
+        next.targetArchitecture = "";
+      }
+    }
     setCfg(next);
   };
 
   return (
-    <div>
+    <div className="page-stack">
       <div className="page-header">
         <h1>
           Training Data Runs <HelpBubble helpId="data-runs.pipeline" />
         </h1>
         <p>
-          Jeder Run ist eine frei konfigurierbare Kuratierungs-Pipeline in sechs
-          Abschnitten — von der Datenquelle bis zu exportfähigen Trainingsdaten.
+          Each run is a freely configurable curation pipeline in six sections —
+          from the data source to exportable training data.
         </p>
       </div>
 
-      {error && <div className="empty-state">{error}</div>}
-      {result && <div className="stat-label">{result}</div>}
+      {error && <div className="form-error">{error}</div>}
+      {result && <div className="form-notice">{result}</div>}
 
       {!runId && (
         <>
-          <div className="card" style={{ marginBottom: 16 }}>
-            <h3>Neuen Run anlegen</h3>
+          <div className="card">
+            <h3 className="card-title">Create a new run</h3>
             <div className="field-row" style={{ flexWrap: "wrap", gap: 8 }}>
               <input
                 className="input"
-                placeholder="Run-Name"
+                placeholder="Run name"
                 value={newRunName}
                 onChange={(e) => setNewRunName(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && void createRun()}
@@ -1010,7 +1876,7 @@ export default function DataRuns() {
                 onChange={(e) => setNewRunSession(e.target.value)}
                 aria-label="Session"
               >
-                <option value="">— Session zuordnen —</option>
+                <option value="">— assign a session —</option>
                 {sessions.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}
@@ -1018,29 +1884,33 @@ export default function DataRuns() {
                 ))}
               </select>
               <button className="button button-primary" disabled={busy || !newRunName.trim()} onClick={() => void createRun()}>
-                Run anlegen
+                Create run
               </button>
             </div>
           </div>
 
+          <div
+            className="card"
+            style={{ padding: "var(--space-3) var(--space-4) var(--space-4)" }}
+          >
           <div className="field-row" style={{ marginBottom: 8, flexWrap: "wrap", gap: 8 }}>
             <input
               className="input"
-              placeholder="Runs filtern…"
+              placeholder="Filter runs…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               style={{ width: 200 }}
             />
-            <select className="select" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Status-Filter">
-              <option value="">— Status —</option>
+            <select className="select" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Status filter">
+              <option value="">— status —</option>
               {STATUS_OPTIONS.map((s) => (
                 <option key={s} value={s}>
                   {s}
                 </option>
               ))}
             </select>
-            <select className="select" value={sessionFilter} onChange={(e) => setSessionFilter(e.target.value)} aria-label="Session-Filter">
-              <option value="">— alle Sessions —</option>
+            <select className="select" value={sessionFilter} onChange={(e) => setSessionFilter(e.target.value)} aria-label="Session filter">
+              <option value="">— all sessions —</option>
               {sessions.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name}
@@ -1057,15 +1927,15 @@ export default function DataRuns() {
                 {sortHeader("status", "Status")}
                 <th>Stages</th>
                 <th>Dataset</th>
-                <th>Dateien</th>
-                {sortHeader("updated_at", "Aktualisiert")}
+                <th>Files</th>
+                {sortHeader("updated_at", "Updated")}
                 <th />
               </tr>
             </thead>
             <tbody>
               {visible.length === 0 && (
                 <tr>
-                  <td colSpan={7}>Keine Runs gefunden.</td>
+                  <td colSpan={7}>No runs found.</td>
                 </tr>
               )}
               {visible.map((run) => (
@@ -1073,12 +1943,12 @@ export default function DataRuns() {
                   <td>{run.name}</td>
                   <td>{sessions.find((s) => s.id === run.session_id)?.name ?? "—"}</td>
                   <td>
-                    <span className="badge badge-neutral">{run.status}</span>
+                    <span className={statusBadge(run.status)}>{run.status}</span>
                   </td>
-                  <td style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
+                  <td className="cell-mono">
                     {Array.isArray(run.stages) ? run.stages.map((s) => s.kind).join(" → ") : "—"}
                   </td>
-                  <td>{run.dataset_id ? `${run.dataset_id.slice(0, 8)}…` : "—"}</td>
+                  <td className="cell-mono">{run.dataset_id ? `${run.dataset_id.slice(0, 8)}…` : "—"}</td>
                   <td>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
                       {runArtifacts(run).map((a) => (
@@ -1088,7 +1958,7 @@ export default function DataRuns() {
                           href={`/api/datasets/${run.dataset_id}/export/${a.head}`}
                           target="_blank"
                           rel="noreferrer"
-                          title={`${a.head}.jsonl (${a.rows} Zeilen) — öffnen`}
+                          title={`${a.head}.jsonl (${a.rows} rows) — open`}
                           style={{ textDecoration: "none" }}
                         >
                           {a.head}.jsonl ({a.rows})
@@ -1097,17 +1967,24 @@ export default function DataRuns() {
                       {runArtifacts(run).length === 0 && "—"}
                     </div>
                   </td>
-                  <td>{new Date(run.updated_at).toLocaleString()}</td>
+                  <td>{shortDate(run.updated_at)}</td>
                   <td>
                     <div className="field-row" style={{ gap: 6, marginBottom: 0 }}>
-                    <Link className="button" to={`/training-data/runs/${run.id}`}>
+                    <Link className="button button-ghost" to={`/training-data/runs/${run.id}`}>
                       Pipeline
                     </Link>
                     <button className="button button-primary" disabled={busy} onClick={() => void executeRun(run.id)}>
-                      Ausführen
+                      Execute
                     </button>
-                    <button className="button button-ghost" onClick={() => void deleteRun(run.id)}>
-                      Löschen
+                    <button
+                      className="button"
+                      title="Duplicate the run with the same stages — choose a different target schema in step 3 of the copy (variant A)"
+                      onClick={() => void duplicateRun(run.id)}
+                    >
+                      Duplicate
+                    </button>
+                    <button className="button button-danger" onClick={() => void deleteRun(run.id)}>
+                      Delete
                     </button>
                     </div>
                   </td>
@@ -1115,93 +1992,337 @@ export default function DataRuns() {
               ))}
             </tbody>
           </table>
+          </div>
         </>
       )}
 
       {detail && (
-        <div>
-          <div className="field-row" style={{ justifyContent: "space-between", marginBottom: 12 }}>
-            <h2 style={{ margin: 0 }}>
+        <div className="page-stack">
+          <div className="field-row" style={{ justifyContent: "space-between" }}>
+            <h2 className="card-title" style={{ margin: 0, marginBottom: 0 }}>
               {detail.name}{" "}
-              <span className="badge badge-neutral">{detail.status}</span>
+              <span className={statusBadge(detail.status)}>{detail.status}</span>
             </h2>
             <div className="field-row" style={{ gap: 6 }}>
               <button className="button" onClick={() => navigate("/training-data/runs")}>
-                ← Zu allen Runs
+                ← Back to all runs
               </button>
               <button className="button" disabled={busy || !cfg.sourceId} onClick={() => void saveConfig()}>
-                Nur speichern
+                Save only
               </button>
               <button className="button button-primary" disabled={busy || !cfg.sourceId} onClick={() => void saveAndExecute()}>
-                Speichern + Ausführen
+                Save + execute
               </button>
             </div>
           </div>
+
+          {/* Run dashboard — scan-level facts above the editable sections. */}
+          <div className="card" aria-label="Run dashboard">
+            <h3
+              className="card-title"
+              style={{ fontSize: "var(--text-lg)", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+            >
+              <span>
+                Pipeline{" "}
+                <span className="stat-label">overview — details in the steps below</span>
+              </span>
+              <button
+                className="button button-ghost"
+                aria-expanded={dashOpen}
+                onClick={() => setDashOpen((v) => !v)}
+              >
+                {dashOpen ? "Collapse" : "Expand"}
+              </button>
+            </h3>
+            {dashOpen && (
+              <div className="dash-grid">
+                <div className="dash-cell">
+                  <div className="dash-cell-title">Stages</div>
+                  {(detail.stages ?? []).map((s, i) => {
+                    const done = Boolean(
+                      (detail.results as Record<string, unknown> | undefined)?.[`stage_${i}_${s.kind}`],
+                    );
+                    return (
+                      <div key={`${s.kind}-${i}`} className="dash-stage-row">
+                        <span className={`dash-stage-dot ${done ? "is-done" : ""}`} />
+                        {STAGE_LABELS[s.kind] ?? s.kind}
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="dash-cell">
+                  <div className="dash-cell-title">Items</div>
+                  <div className="dash-chips">
+                    <span className="badge badge-neutral">{runItems.length} total</span>
+                    {(["approved", "rejected", "raw", "curated"] as const).map((st) => {
+                      const n = runItems.filter((i) => i.status === st).length;
+                      return n > 0 ? (
+                        <span key={st} className={`badge ${itemStatusBadge(st)}`}>{n} {st}</span>
+                      ) : null;
+                    })}
+                  </div>
+                </div>
+                <div className="dash-cell">
+                  <div className="dash-cell-title">Version &amp; export</div>
+                  <dl>
+                    <dt>Version</dt><dd>v{detail.version ?? 1}</dd>
+                    <dt>Bundle</dt>
+                    <dd className="cell-mono">
+                      {(detail.results?.export_bundle as { folder_path?: string } | undefined)?.folder_path ?? "— not exported yet —"}
+                    </dd>
+                    <dt>Created</dt><dd>{shortDate(detail.created_at)}</dd>
+                    <dt>Updated</dt><dd>{shortDate(detail.updated_at)}</dd>
+                  </dl>
+                </div>
+                <div className="dash-cell">
+                  <div className="dash-cell-title">Files</div>
+                  <dl>
+                    <dt>Input file</dt>
+                    <dd>
+                      {cfg.sourceId ? (
+                        <div className="dash-file-row">
+                          <span
+                            className="cell-mono"
+                            title={sources.find((s) => s.id === cfg.sourceId)?.name ?? ""}
+                            style={{ flex: "1 1 160px", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                          >
+                            {sources.find((s) => s.id === cfg.sourceId)?.name ?? cfg.sourceId}
+                          </span>
+                          <a
+                            className="button button-ghost"
+                            href={`/api/sources/${cfg.sourceId}/content`}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            View
+                          </a>
+                          <a
+                            className="button button-ghost"
+                            href={`/api/sources/${cfg.sourceId}/content?download=1`}
+                          >
+                            Download
+                          </a>
+                        </div>
+                      ) : (
+                        "—"
+                      )}
+                    </dd>
+                    <dt>Output (bundle)</dt>
+                    <dd>
+                      {bundleResult?.folder_path ? (
+                        <div className="dash-file-row">
+                          <span
+                            className="cell-mono"
+                            title={bundleResult.folder_path}
+                            style={{ flex: "1 1 220px", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                          >
+                            {bundleResult.folder_path}
+                          </span>
+                          <span className="stat-label">
+                            {bundleResult.train ?? 0} train / {bundleResult.dev ?? 0} dev
+                          </span>
+                          <button
+                            className="button button-ghost"
+                            onClick={() => void revealBundle()}
+                          >
+                            Open folder
+                          </button>
+                        </div>
+                      ) : (
+                        "— not exported yet (Create split & export in step 6) —"
+                      )}
+                    </dd>
+                  </dl>
+                </div>
+                <div className="dash-cell">
+                  <div className="dash-cell-title">Actions</div>
+                  <div className="field-row" style={{ gap: 6, marginBottom: 0 }}>
+                    <button className="button button-ghost" onClick={() => void copyLog()}>
+                      Copy log
+                    </button>
+                    <button className="button button-ghost" onClick={() => void revealLogFile()}>
+                      Log file path
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+            </div>
 
           {sectionCard("1", "Data Input Selection", "pipeline.input", (
             <>
             <>
               <p className="stat-label">
-                Quelle der Pipeline: strukturierte JSON-Datei oder Textdokument.
-                Neue Quellen hochgeladen werden im Workbench-Bereich unter /training-data.
+                Pipeline source: a structured JSON file or a text document. New
+                sources are uploaded in the workbench area under /training-data.
               </p>
               <div className="field-row" style={{ flexWrap: "wrap", gap: 8 }}>
                 <select
                   className="select"
                   value={cfg.sourceId}
                   onChange={(e) => updateAndPersist("sourceId", e.target.value)}
-                  aria-label="Datenquelle"
+                  aria-label="Data source"
                   style={{ width: 320 }}
                 >
-                  <option value="">— Quelle wählen —</option>
+                  <option value="">— choose a source —</option>
                   {sources.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.name} ({(s.size / 1024).toFixed(1)} KB)
                     </option>
                   ))}
                 </select>
-                <Link className="button" to="/training-data">
-                  Quellen verwalten…
+                <Link className="button" to="/training-data/sources">
+                  Manage sources…
                 </Link>
-              </div>
-              <div className="field-row" style={{ marginTop: 8, flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-                <button
-                  className="button"
-                  onClick={() => void createSampleCase()}
-                >
-                  Beispiel-Quelle anlegen
-                </button>
-                <span className="stat-label">
-                  Legt eine strukturierte Beispieldatei an und wählt sie aus — zum
-                  Ausprobieren der kompletten Pipeline.
-                </span>
               </div>
               {!cfg.sourceId && (
                 <p className="stat-label" style={{ marginTop: 6 }}>
-                  Ohne Quelle kann die Pipeline nicht ausgeführt werden.
+                  Without a source the pipeline cannot run.
                 </p>
               )}
+              <div className="config-panel" style={{ marginTop: 6 }}>
+                <b>Quell-Format (xlsx/csv → JSON)</b>
+                <p className="stat-label" style={{ marginTop: 2 }}>
+                  Excel-/Text-Tabellen werden einmalig in eine JSON-Quelle
+                  umgewandelt und als Quelle gesetzt — danach arbeitet die
+                  Pipeline ausschliesslich mit JSON.
+                </p>
+                <div className="field-row" style={{ gap: 8, marginTop: 6 }}>
+                  <input
+                    type="file"
+                    accept=".xlsx,.xls,.csv,.tsv"
+                    style={{ fontSize: 12 }}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) {
+                        void convertFile(file);
+                        e.target.value = "";
+                      }
+                    }}
+                    disabled={convertBusy}
+                  />
+                  {convertBusy && <span className="stat-label">Konvertiere…</span>}
+                </div>
+              </div>
             <StepConfigControls step="input" payload={stepPayload("input")} onApply={applyStepValues} />
             </>
             </>
           ))}
 
-          {sectionCard("2", "Pre-Processing (Chunking)", "pipeline.preprocessing", (
+          {sectionCard("2", "Pre-Processing", "pipeline.preprocessing", (
             <>
             <>
-              <div className="field-row" style={{ flexWrap: "wrap", gap: 8 }}>
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={cfg.useChunk}
-                    onChange={(e) => updateAndPersist("useChunk", e.target.checked)}
-                    style={{ marginRight: 6 }}
-                  />
-                  Chunking aktiv
-                </label>
+              <div className="config-panel" style={{ marginTop: 6 }}>
+                <b>Pre-Processing-Optionen</b>
+                <p className="stat-label" style={{ marginTop: 2 }}>
+                  Deterministische Transformationen vor dem Chunking. Läuft nur,
+                  wenn der Run eine aktuelle Quell-Datei hat (Schritt 1).
+                </p>
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    gap: "6px 18px",
+                    marginTop: 6,
+                  }}
+                >
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={cfg.ppWhitespace}
+                      onChange={(e) => updateAndPersist("ppWhitespace", e.target.checked)}
+                    />{" "}
+                    Whitespace normalisieren
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={cfg.ppUnicode}
+                      onChange={(e) => updateAndPersist("ppUnicode", e.target.checked)}
+                    />{" "}
+                    Unicode bereinigen
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={cfg.ppStripMarkup}
+                      onChange={(e) => updateAndPersist("ppStripMarkup", e.target.checked)}
+                    />{" "}
+                    HTML/Markdown entfernen
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={cfg.ppLowercase}
+                      onChange={(e) => updateAndPersist("ppLowercase", e.target.checked)}
+                    />{" "}
+                    Kleinbuchstaben (Case-Folding)
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={cfg.ppRedactPii}
+                      onChange={(e) => updateAndPersist("ppRedactPii", e.target.checked)}
+                    />{" "}
+                    PII schwärzen (E-Mail, URL, Telefon)
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={cfg.ppDedup}
+                      onChange={(e) => updateAndPersist("ppDedup", e.target.checked)}
+                    />{" "}
+                    Duplikate überspringen
+                  </label>
+                </div>
+                <div className="field-row" style={{ gap: 12, marginTop: 8, flexWrap: "wrap" }}>
+                  <label>
+                    Min. Zeichen
+                    <input
+                      className="input"
+                      type="number"
+                      min={0}
+                      value={cfg.ppMinLen}
+                      onChange={(e) => updateAndPersist("ppMinLen", Number(e.target.value))}
+                      title="Gilt pro Item (bzw. pro Chunk) NACH dem Pre-Processing, in Zeichen. 0 = aus; kürzere Items werden übersprungen."
+                      style={{ width: 70, marginLeft: 6 }}
+                    />
+                  </label>
+                  <label>
+                    Max. Zeichen
+                    <input
+                      className="input"
+                      type="number"
+                      min={0}
+                      value={cfg.ppMaxLen}
+                      onChange={(e) => updateAndPersist("ppMaxLen", Number(e.target.value))}
+                      title="Gilt pro Item (bzw. pro Chunk) NACH dem Pre-Processing, in Zeichen. 0 = aus; längere Items werden übersprungen."
+                      style={{ width: 70, marginLeft: 6 }}
+                    />
+                  </label>
+                </div>
+              </div>
+              <div className="config-panel" style={{ marginTop: 6 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <b>Chunking</b>
+                  <label style={{ display: "flex", alignItems: "center", gap: 5, fontWeight: 400 }}>
+                    <input
+                      type="checkbox"
+                      checked={cfg.useChunk}
+                      onChange={(e) => updateAndPersist("useChunk", e.target.checked)}
+                      title="Chunking aktivieren"
+                    />
+                    Chunking aktivieren
+                  </label>
+                </div>
+                <p className="stat-label" style={{ marginTop: 2 }}>
+                  Für kleine Quellen kann Chunking deaktiviert bleiben — das Dokument
+                  geht dann als ein einzelnes Item in die Pipeline.
+                </p>
+                <div className="field-row" style={{ marginTop: 6 }}>
                 <select className="select" value={cfg.chunkStrategy} onChange={(e) => updateAndPersist("chunkStrategy", e.target.value)} disabled={!cfg.useChunk} aria-label="Strategie">
-                  <option value="paragraph">Absatz (Satzgrenzen-Blöcke)</option>
-                  <option value="sentence">Einzelne Sätze</option>
+                  <option value="paragraph">Paragraph (sentence-boundary blocks)</option>
+                  <option value="sentence">Single sentences</option>
                   <option value="window">Gleitendes Fenster</option>
                 </select>
                 <label>
@@ -1217,7 +2338,7 @@ export default function DataRuns() {
                   />
                 </label>
                 <label>
-                  Überlappung
+                  Overlap
                   <input
                     className="input"
                     type="number"
@@ -1241,60 +2362,149 @@ export default function DataRuns() {
                 </label>
               </div>
               <p className="stat-label" style={{ marginTop: 6 }}>
-                Vorkonfiguriert ist der deterministische Chunker (Absatz/Satz/Fenster) —
-                reproduzierbar und ohne LLM-Kosten. LLM-gestützte Zerlegung folgt als Option.
+                The deterministic chunker (paragraph/sentence/window) is preconfigured —
+                reproducible and without LLM cost. LLM-based decomposition follows as an option.
               </p>
+              </div>
             <StepConfigControls step="preprocessing" payload={stepPayload("preprocessing")} onApply={applyStepValues} />
             </>
             </>
           ))}
 
-          {sectionCard("3", "Data Output Settings (Beispiel-Typen)", "pipeline.output_settings", (
+          {sectionCard("3", "Data Output Settings", "pipeline.output_settings", (
             <>
             <>
-              <div className="field-row" style={{ flexWrap: "wrap", gap: 12 }}>
-                {EXAMPLE_TYPES.map((t) => (
-                  <label key={t.key} style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                    <input
-                      type="checkbox"
-                      checked={cfg.exampleTypes.includes(t.key)}
-                      onChange={(e) =>
-                        updateAndPersist(
-                          "exampleTypes",
-                          e.target.checked
-                            ? [...cfg.exampleTypes, t.key]
-                            : cfg.exampleTypes.filter((x) => x !== t.key),
-                        )
-                      }
+              <div className="config-panel">
+                <b>Target schema (variant A: one schema per run)</b>
+                <p className="stat-label" style={{ marginTop: 2 }}>
+                  The target schema determines the export format (cats/spans/ents) and
+                  the spaCy pipeline in the config.cfg. Without a schema, the
+                  free export over the example types below applies.
+                </p>
+                <p className="stat-label" style={{ marginTop: 4 }}>
+                  Token-level components (tagger, morphologizer, dependency parser,
+                  senter, lemmatizer, entity linker) read their annotations via
+                  fixed field names from passthrough fields: tags, morphs,
+                  sent_starts, lemmas, deps (+ heads), links, tokens.
+                </p>
+                <div className="field-row" style={{ flexWrap: "wrap", gap: 8, marginTop: 6 }}>
+                  <select
+                    className="select"
+                    value={cfg.targetComponent}
+                    onChange={(e) => updateAndPersist("targetComponent", e.target.value)}
+                    aria-label="spaCy-Zielkomponente"
+                    style={{ width: 300 }}
+                  >
+                    <option value="">— no target schema (free export) —</option>
+                    <optgroup label="Classification / structure">
+                      <option value="textcat">Text Classification (textcat)</option>
+                      <option value="spancat">Span Classification (spancat)</option>
+                      <option value="ner">Named Entity Recognition (ner)</option>
+                    </optgroup>
+                    <optgroup label="Token-level (needs label annotations)">
+                      <option value="tagger">Part-of-Speech Tagger (tagger)</option>
+                      <option value="morphologizer">Morphologizer</option>
+                      <option value="senter">SentenceRecognizer (senter)</option>
+                      <option value="dependency_parser">Dependency Parser</option>
+                      <option value="edit_tree_lemmatizer">EditTreeLemmatizer</option>
+                    </optgroup>
+                    <optgroup label="Vector / LM">
+                      <option value="tok2vec_pretrain">Tok2Vec Pretraining</option>
+                      <option value="transformer_finetune">Transformer fine-tuning (requires spacy-transformers)</option>
+                      <option value="entity_linker" disabled>
+                        Entity Linker — pending: KB-Design (Plan)
+                      </option>
+                    </optgroup>
+                  </select>
+                  {cfg.targetComponent === "textcat" && (
+                    <select
+                      className="select"
+                      value={cfg.targetMode}
+                      onChange={(e) => updateAndPersist("targetMode", e.target.value)}
+                      aria-label="Textcat mode"
+                    >
+                      <option value="single_label">Single-label (exclusive classes)</option>
+                      <option value="multi_label">Multi-label (several at once)</option>
+                    </select>
+                  )}
+                  {cfg.targetMode === "multi_label" && cfg.targetComponent !== "textcat" && (
+                    <span className="stat-label">
+                      Multi-Label ist inaktiv — in spaCy nur über textcat
+                      (exclusive_classes=false) möglich.
+                    </span>
+                  )}
+                </div>
+                {cfg.targetComponent && (
+                  <div className="field-row" style={{ flexWrap: "wrap", gap: 8, marginTop: 6 }}>
+                    <ArchDropdown
+                      value={cfg.targetArchitecture}
+                      options={ARCHITECTURES[cfg.targetComponent] ?? []}
+                      meta={ARCH_META}
+                      onChange={(value) => updateAndPersist("targetArchitecture", value)}
                     />
-                    {t.label}
-                  </label>
-                ))}
+                    {spacyVersion && (
+                      <span className="stat-label" title="Probe of the local spaCy environment (/api/assistant/spacy-status)">
+                        local spaCy: {spacyVersion}
+                      </span>
+                    )}
+                  </div>
+                )}
+                {archWarning && (
+                  <p style={{ color: "var(--color-warning, #d97706)", marginTop: 6, fontSize: 13 }}>
+                    {archWarning}
+                  </p>
+                )}
               </div>
-              <p className="stat-label" style={{ marginTop: 6 }}>
-                Ausgewählte Typen bestimmen die Export-Heads: type (examples),
-                relevance (negative/contrastive), relation (Tripel-Paare mit
-                {" <SEP> "}-Trenner).
-              </p>
+              <div className="config-panel" style={{ marginTop: 6 }}>
+                <b>Example types (export heads) <HelpBubble helpId="pipeline.example_types" /></b>
+                <p className="stat-label" style={{ marginTop: 2 }}>
+                  Selected types determine the export heads: type (examples),
+                  relevance (negative/contrastive), relation (triplet pairs with
+                  {" <SEP> "} separator).
+                </p>
+                <div className="example-types-grid">
+                  {EXAMPLE_TYPES.map((t) => (
+                    <label key={t.key}>
+                      <input
+                        type="checkbox"
+                        checked={cfg.exampleTypes.includes(t.key)}
+                        onChange={(e) =>
+                          updateAndPersist(
+                            "exampleTypes",
+                            e.target.checked
+                              ? [...cfg.exampleTypes, t.key]
+                              : cfg.exampleTypes.filter((x) => x !== t.key),
+                          )
+                        }
+                      />
+                      <span>{t.label}</span>
+                      <HelpBubble helpId={`pipeline.example_types.${t.key}`} />
+                    </label>
+                  ))}
+                </div>
+              </div>
             <StepConfigControls step="output_settings" payload={stepPayload("output_settings")} onApply={applyStepValues} />
             </>
             </>
           ))}
 
-          {sectionCard("4", "Data Processing (KI / Modell)", "pipeline.processing", (
+          {sectionCard("4", "Data Processing", "pipeline.processing", (
             <>
             <>
               <div className="field-row" style={{ flexWrap: "wrap", gap: 8 }}>
-                <select className="select" value={cfg.providerId} onChange={(e) => updateAndPersist("providerId", e.target.value)} aria-label="Modell/Provider" style={{ width: 300 }}>
-                  <option value="">— kein LLM (nur Import) —</option>
+                <select className="select" value={cfg.providerId} onChange={(e) => updateAndPersist("providerId", e.target.value)} aria-label="Model provider" style={{ width: 300 }}>
+                  <option value="">— no LLM (import only) —</option>
                   {providers.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name} ({p.kind})
                     </option>
                   ))}
                 </select>
+                <span className="stat-label" style={{ fontWeight: 600 }}>
+                  Multi-Label: {isMultiLabel(cfg) ? "aktiv" : "inaktiv (nur textcat)"}
+                </span>
                 <label>
-                  Limit (0 = alle)
+                  Limit <HelpBubble helpId="processing.limit" />
                   <input
                     className="input"
                     type="number"
@@ -1306,22 +2516,398 @@ export default function DataRuns() {
                   />
                 </label>
               </div>
-              <div style={{ marginTop: 8 }}>
+              <div className="config-panel" style={{ marginTop: 8 }}>
                 <b style={{ fontSize: 13 }}>
-                  Prompt-Vorlage bearbeiten <HelpBubble helpId="pipeline.prompt" />
+                  Label-Strategie <HelpBubble helpId="pipeline.labels" />
                 </b>
-                <textarea
-                  className="input"
+                <span className="stat-label" style={{ marginLeft: 8, fontWeight: 600 }}>
+                  Multi-Label: {isMultiLabel(cfg) ? "aktiv" : "inaktiv (nur textcat)"}
+                </span>
+                <p className="stat-label" style={{ marginTop: 2 }}>
+                  Wie die Label-Vokabular bestimmt wird — deterministisch aus dem
+                  importierten Datensatz, manuell eingetragen oder per LLM aus der
+                  Quell-Stichprobe vorgeschlagen.
+                </p>
+                <div className="field-row" style={{ flexWrap: "wrap", gap: 8, marginTop: 6 }}>
+                  <select
+                    className="select"
+                    aria-label="Label-Strategie"
+                    value={labelMode}
+                    onChange={(e) => {
+                      const mode = e.target.value as typeof labelMode;
+                      setLabelMode(mode);
+                      if (mode === "deterministisch") updateAndPersist("aiLabels", "");
+                    }}
+                    style={{ width: 260 }}
+                  >
+                    <option value="deterministisch">Deterministic: derive labels from the dataset</option>
+                    <option value="manuell">Manual: set labels explicitly</option>
+                    <option value="llm">LLM: generate suggestions from the source</option>
+                  </select>
+                  {(labelMode === "manuell" || labelMode === "llm") && (
+                    <input
+                      className="input"
+                      style={{ width: 320 }}
+                      placeholder={labelMode === "manuell" ? "Allowed labels (comma-separated)" : "Suggestion labels (comma-separated, empty = auto-accepted)"}
+                      value={cfg.aiLabels}
+                      onChange={(e) => updateAndPersist("aiLabels", e.target.value)}
+                      disabled={labelMode === "llm" && labelBusy}
+                    />
+                  )}
+                  {labelMode === "llm" && (
+                    <button
+                      className="button button-primary"
+                      onClick={() => void fetchLabelProposals()}
+                      disabled={!cfg.providerId || labelBusy}
+                    >
+                      {labelBusy ? "Analyzing source…" : "Get label suggestions"}
+                    </button>
+                  )}
+                  {labelMode === "deterministisch" && (
+                    <span className="stat-label">
+                      Empty label field in the run: the annotator derives labels from the
+                      imported dataset (current fallback logic).
+                    </span>
+                  )}
+                </div>
+                <div className="field-row" style={{ gap: 8, marginTop: 6 }}>
+                  <label style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                    <input
+                      type="checkbox"
+                      checked={cfg.strictLabels}
+                      onChange={(e) => updateAndPersist("strictLabels", e.target.checked)}
+                    />
+                    Label-Vokabular erzwingen
+                  </label>
+                  <span className="stat-label">
+                    An: unbekannte LLM-Labels verwerfen das Item. Aus: Item bleibt,
+                    unbekannte Labels werden in der Curation markiert.
+                  </span>
+                </div>
+                {labelMode === "llm" && (
+                  <div style={{ marginTop: 8 }}>
+                    <h4 className="card-section-title" style={{ margin: 0 }}>
+                      User prompt for the label analysis <HelpBubble helpId="pipeline.labels" />
+                    </h4>
+                    <div className="field-row" style={{ gap: 8, marginTop: 4 }}>
+                      <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        Prompt laden
+                        <select
+                          className="select"
+                          value=""
+                          onChange={(e) => {
+                            const p = userPrompts.find((x) => x.id === e.target.value);
+                            if (p) updateAndPersist("labelPrompt", p.content);
+                          }}
+                          disabled={userPrompts.length === 0}
+                          title="Gespeicherten User-Prompt aus der Prompt Library einsetzen"
+                        >
+                          <option value="">— aus Bibliothek —</option>
+                          {userPrompts.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <span className="stat-label">
+                        {userPrompts.length} in der Bibliothek — verwalten unter Data → Prompt Library
+                      </span>
+                    </div>
+                    <p className="stat-label" style={{ marginTop: 2 }}>
+                      The LLM sees a source sample, the target schema from section 3, the
+                      example types and the field mapping. Here you can steer
+                      the analysis further.
+                    </p>
+                    <CodeEditor
+                      value={cfg.labelPrompt}
+                      onChange={(text) => updateAndPersist("labelPrompt", text)}
+                      rows={3}
+                      minHeight={70}
+                      readOnly={!cfg.providerId || labelBusy}
+                      style={{ marginTop: 4 }}
+                    />
+                  </div>
+                )}
+                {labelMode === "llm" && labelProposals.length > 0 && (
+                  <div style={{ marginTop: 8 }}>
+                    <h4 className="card-section-title" style={{ margin: 0 }}>LLM suggestions</h4>
+                    <div className="example-types-grid" style={{ marginTop: 4 }}>
+                      {labelProposals.map((p, i) => (
+                        <label key={`${p.label}-${i}`} style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                          <input
+                            type="checkbox"
+                            checked={cfg.aiLabels.split(",").map((s) => s.trim()).includes(p.label)}
+                            onChange={(e) =>
+                              e.target.checked
+                                ? updateAndPersist("aiLabels", cfg.aiLabels.trim() ? `${cfg.aiLabels.trim()}, ${p.label}` : p.label)
+                                : updateAndPersist(
+                                    "aiLabels",
+                                    cfg.aiLabels.split(",").map((s) => s.trim()).filter((x) => x !== p.label).join(", "),
+                                  )
+                            }
+                          />
+                          <span>
+                            <b style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>{p.label}</b>
+                            {p.description && <span className="stat-label"> — {p.description}</span>}
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                    <div className="field-row" style={{ alignItems: "center", gap: 8, marginTop: 6 }}>
+                      <button className="button button-ghost" onClick={acceptLabelProposals}>
+                        Accept all suggestions
+                      </button>
+                      <button
+                        className="button button-ghost"
+                        onClick={() => void runVocabCheck(labelProposals.map((p) => p.label))}
+                        disabled={!cfg.sourceId || vocabBusy || labelProposals.length === 0}
+                        title="Deterministischer Abgleich: Suggestions gegen das Label-Vokabular der Quell-Datei (kein LLM)"
+                      >
+                        {vocabBusy ? "Checking…" : "Vokabular abgleichen"}
+                      </button>
+                      {vocabCheck && (
+                        <span
+                          className="stat-label"
+                          style={{
+                            fontWeight: 600,
+                            color:
+                              vocabCheck.missing_from_suggestions.length ||
+                              vocabCheck.unknown_in_suggestions.length
+                                ? "var(--color-warning, #d97706)"
+                                : undefined,
+                          }}
+                        >
+                          {vocabCheck.missing_from_suggestions.length ||
+                          vocabCheck.unknown_in_suggestions.length
+                            ? `Diff: ${vocabCheck.missing_from_suggestions.length} fehlend / ${vocabCheck.unknown_in_suggestions.length} unbekannt`
+                            : "Voll abgedeckt"}
+                        </span>
+                      )}
+                    </div>
+                    {vocabCheck && vocabApply && (
+                      <div className="config-panel" style={{ marginTop: 8 }}>
+                        <b style={{ fontSize: 13 }}>
+                          Abgleich mit Datei-Vokabular (Feld: {vocabCheck.field})
+                        </b>
+                        <p className="stat-label" style={{ marginTop: 2 }}>
+                          Fehlende Labels ergänzen, unbekannte ausschließen, Umbenennungen
+                          korrigieren — dann übernehmen.
+                        </p>
+                        {vocabCheck.missing_from_suggestions.length > 0 && (
+                          <div style={{ marginTop: 6 }}>
+                            <b style={{ fontSize: 12 }}>
+                              Fehlend (in Datei, nicht vorgeschlagen)
+                            </b>
+                            <div className="example-types-grid" style={{ marginTop: 2 }}>
+                              {vocabCheck.missing_from_suggestions.map((l) => (
+                                <label key={`add-${l}`} style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(vocabApply.addMissing[l])}
+                                    onChange={(e) =>
+                                      setVocabApply((prev) =>
+                                        prev
+                                          ? { ...prev, addMissing: { ...prev.addMissing, [l]: e.target.checked } }
+                                          : prev,
+                                      )
+                                    }
+                                  />
+                                  <b style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>{l}</b>
+                                </label>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                        {vocabCheck.unknown_in_suggestions.length > 0 && (
+                          <div style={{ marginTop: 6 }}>
+                            <b style={{ fontSize: 12 }}>Zuordnung unbekannter Vorschläge</b>
+                            <p className="stat-label" style={{ marginTop: 2 }}>
+                              „LLM-Abgleich" lässt das Modell Vorschläge auf Datei-Labels map
+                              pen — jede Zuordnung bleibt per Dropdown editierbar.
+                            </p>
+                            <button
+                              className="button button-ghost"
+                              style={{ marginTop: 4 }}
+                              disabled={vocabMapBusy || vocabBusy}
+                              onClick={() => void llmMapVocab()}
+                            >
+                              {vocabMapBusy ? "LLM-Abgleich…" : "LLM-Abgleich"}
+                            </button>
+                            <div className="vocab-map-list" style={{ marginTop: 6 }}>
+                              {vocabCheck.unknown_in_suggestions.map((l) => (
+                                <label key={`map-${l}`} style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                                  <span style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>{l}</span>
+                                  <select
+                                    className="select"
+                                    value={vocabApply.mapping[l] ?? ""}
+                                    onChange={(e) =>
+                                      setVocabApply((prev) =>
+                                        prev
+                                          ? {
+                                              ...prev,
+                                              mapping: { ...prev.mapping, [l]: e.target.value || null },
+                                              dropUnknown: { ...prev.dropUnknown, [l]: !e.target.value },
+                                            }
+                                          : prev,
+                                      )
+                                    }
+                                  >
+                                    <option value="">ausschließen</option>
+                                    {vocabCheck.vocabulary.map((v) => (
+                                      <option key={v} value={v}>{v}</option>
+                                    ))}
+                                  </select>
+                                </label>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        <button className="button button-primary" onClick={applyVocabActions} style={{ marginTop: 8 }}>
+                          Übernehmen
+                        </button>
+                      </div>
+                    )}
+                    {rawProposal && (
+                      <div style={{ marginTop: 10 }}>
+                        <b style={{ fontSize: 13 }}>Rohdaten der Antwort (editierbar)</b>
+                        <CodeEditor
+                          value={rawProposal}
+                          onChange={setRawProposal}
+                          rows={8}
+                          minHeight={120}
+                          style={{ marginTop: 4 }}
+                        />
+                        <div className="field-row" style={{ gap: 8, marginTop: 6 }}>
+                          <button
+                            className="button button-ghost"
+                            title="Copies the (edited) JSON response into the user prompt — steers the next analysis round"
+                            onClick={() =>
+                              updateAndPersist(
+                                "labelPrompt",
+                                cfg.labelPrompt.trim()
+                                  ? `${cfg.labelPrompt.trim()}\n\n${rawProposal}`
+                                  : rawProposal,
+                              )
+                            }
+                          >
+                            Copy into user prompt
+                          </button>
+                          <button
+                            className="button button-ghost"
+                            onClick={() => setRawProposal("")}
+                            title="Clear the box"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <b style={{ fontSize: 13, display: "block", marginTop: 12 }}>
+                      Label-Chat
+                    </b>
+                    <p className="stat-label" style={{ marginTop: 2 }}>
+                      Führt den durch „Get label suggestions" gestarteten Chat
+                      fort: Streaming-Output + thinking, abbrechenbar. Die
+                      Artefakte oben (Suggestions, Rohdaten) sind fixe
+                      Anker — aus jeder Antwort lassen sich verfeinerte
+                      Roh-Proposals direkt zurückholen.
+                    </p>
+                    <PromptChatBox
+                      providers={providers}
+                      providerId={cfg.providerId}
+                      onProviderChange={(id) => updateAndPersist("providerId", id)}
+                      seed={labelChatSeed}
+                      onUseAsPrompt={(text) => updateAndPersist(
+                        "labelPrompt",
+                        cfg.labelPrompt.trim() ? `${cfg.labelPrompt.trim()}\n\n${text}` : text,
+                      )}
+                      onRefineRaw={refineFromChat}
+                    />
+                  </div>
+                )}
+              </div>
+              <div className="config-panel" style={{ marginTop: 8 }}>
+                <h4 className="card-section-title" style={{ margin: 0 }}>Field mapping</h4>
+                <p className="stat-label" style={{ marginTop: 2 }}>
+                  Defines which source fields take the text, label and spans roles. The
+                  roles follow the target schema from section 3: for text
+                  classification (textcat) the label field is central; for
+                  NER/SpanCat additionally the spans field.
+                </p>
+                <div className="field-row" style={{ marginTop: 6, flexWrap: "wrap", gap: 8 }}>
+                  <input
+                    className={`input${suggestedFields.has("text") ? " is-suggested" : ""}`}
+                    style={{ width: 220 }}
+                    placeholder="Text field (e.g. sentence)"
+                    value={mapping.text}
+                    onChange={(e) => { setSuggestedFields((prev) => { const n = new Set(prev); n.delete("text"); return n; }); setMapping({ ...mapping, text: e.target.value }); }}
+                  />
+                  <input
+                    className={`input${suggestedFields.has("label") ? " is-suggested" : ""}`}
+                    style={{ width: 220 }}
+                    placeholder="Label field (optional)"
+                    value={mapping.label}
+                    onChange={(e) => { setSuggestedFields((prev) => { const n = new Set(prev); n.delete("label"); return n; }); setMapping({ ...mapping, label: e.target.value }); }}
+                  />
+                  {(cfg.targetComponent === "ner" || cfg.targetComponent === "spancat" || !cfg.targetComponent) && (
+                    <input
+                      className="input"
+                      style={{ width: 220 }}
+                      placeholder="Spans field (optional, [start,end,label])"
+                      value={mapping.spans}
+                      onChange={(e) => setMapping({ ...mapping, spans: e.target.value })}
+                    />
+                  )}
+                  <input
+                    className="input"
+                    style={{ width: 240 }}
+                    placeholder="Passthrough fields (comma-separated)"
+                    value={mapping.passthrough}
+                    onChange={(e) => setMapping({ ...mapping, passthrough: e.target.value })}
+                  />
+                  <button
+                    className="button"
+                    onClick={() => void suggestMapping()}
+                    disabled={suggestBusy || !cfg.sourceId}
+                    title="Runs a heuristic over the source sample and fills text/label fields"
+                  >
+                    {suggestBusy ? "Suggesting…" : "Suggest mapping"}
+                  </button>
+                  {mappingBackup && (
+                    <button className="button button-ghost" onClick={revertMapping} title="Restore the mapping from before the suggestion">
+                      Revert
+                    </button>
+                  )}
+                  <button className="button button-primary" onClick={() => void saveMapping()}>
+                    Save mapping
+                  </button>
+                </div>
+                {mappingNote && <p className="stat-label" style={{ marginTop: 4 }}>{mappingNote}</p>}
+              </div>
+              <div className="config-panel" style={{ marginTop: 8 }}>
+                <h4 className="card-section-title" style={{ margin: 0 }}>
+                  Edit prompt template <HelpBubble helpId="pipeline.prompt" />
+                </h4>
+                <p className="stat-label" style={{ marginTop: 2 }}>
+                  Placeholders: {"{labels}"} and {"{text}"} are replaced during
+                  annotation (label vocabulary, example text); {"{text_field}"} and
+                  {"{label_field}"} render the mapped field names. If the template
+                  omits {"{labels}"}/{"{text}"}, the standard block is appended
+                  automatically.
+                </p>
+                <CodeEditor
                   value={cfg.instruction || DEFAULT_PROMPT}
-                  onChange={(e) => updateAndPersist("instruction", e.target.value)}
-                  disabled={!cfg.providerId}
-                  placeholder={DEFAULT_PROMPT}
-                  style={{ width: "100%", minHeight: 110, fontFamily: "var(--font-mono)", fontSize: 12, marginTop: 4 }}
+                  onChange={(v) => updateAndPersist("instruction", v)}
+                  rows={5}
+                  style={{ marginTop: 4 }}
                 />
                 <div className="field-row" style={{ flexWrap: "wrap", gap: 8, marginTop: 6 }}>
                   <input
                     className="input"
-                    placeholder="Erlaubte Labels (Komma-getrennt, leer = aus Datensatz)"
+                    placeholder="Allowed labels (comma-separated, empty = from dataset)"
                     value={cfg.aiLabels}
                     onChange={(e) => updateAndPersist("aiLabels", e.target.value)}
                     disabled={!cfg.providerId}
@@ -1330,9 +2916,9 @@ export default function DataRuns() {
                   <button
                     className="button button-ghost"
                     onClick={() => updateAndPersist("instruction", "")}
-                    title="Prompt-Vorlage auf Standard zurücksetzen"
+                    title="Reset prompt template to default"
                   >
-                    Vorlage zurücksetzen
+                    Reset template
                   </button>
                 </div>
               </div>
@@ -1351,7 +2937,7 @@ export default function DataRuns() {
                     checked={cfg.reviewRequired}
                     onChange={(e) => updateAndPersist("reviewRequired", e.target.checked)}
                   />
-                  Menschliche Sichtung erforderlich
+                  Human review required
                 </label>
                 <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
                   <input
@@ -1389,24 +2975,27 @@ export default function DataRuns() {
                 Dataset: {detail.dataset_id ? (
                   <>
                     <a href={`/api/datasets/${detail.dataset_id}/export`} download>
-                      JSONL herunterladen
+                      Download JSONL
                     </a>{" "}
                     ·{" "}
-                    <Link to={`/training-data?dataset=${detail.dataset_id}`}>
-                      Items kuratieren (Workbench)
+                    <Link to={`/training-data/sources?dataset=${detail.dataset_id}`}>
+                      Curate items (workbench)
                     </Link>
                   </>
                 ) : (
-                  "wird bei der ersten Ausführung erzeugt"
+                  "created on first execution"
                 )}
               </p>
               {detail.dataset_id && (
                 <div className="config-panel" style={{ marginTop: 0 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <b>Split erzeugen</b>
-                    <span className="stat-label">stratifizierte train/dev-Zuordnung über genehmigte Items</span>
+                    <b>
+                      Create split <HelpBubble helpId="train-data.create-split" />
+                    </b>
+                    <span className="stat-label">stratified train/dev assignment over approved items</span>
                     <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                      dev-Anteil
+                      dev ratio
+                      <HelpBubble helpId="train-data.dev-ratio" />
                       <input
                         type="number"
                         className="input"
@@ -1418,41 +3007,59 @@ export default function DataRuns() {
                         id="split-dev-ratio"
                       />
                     </label>
+                    <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      Version
+                      <HelpBubble helpId="train-data.version" />
+                      <input
+                        type="number"
+                        className="input"
+                        min={1}
+                        step={1}
+                        defaultValue={detail.version ?? 1}
+                        style={{ width: 70 }}
+                        id="split-run-version"
+                        onBlur={(e) => void saveRunVersion(Number(e.target.value))}
+                      />
+                    </label>
                     <button
                       className="button button-primary"
+                      disabled={splitBusy}
                       onClick={() => {
                         const ratio = Number((document.getElementById("split-dev-ratio") as HTMLInputElement)?.value ?? 0.2);
-                        void runSplitConversion(ratio);
+                        void runSplitBundle(ratio);
                       }}
                     >
-                      Konvertierung ausführen
+                      {splitBusy ? "Exporting…" : "Create split & export"}
                     </button>
                   </div>
+                  {bundlePath && (
+                    <div className="code-block" style={{ marginTop: 8 }}>{bundlePath}</div>
+                  )}
                 </div>
               )}
               {detail.dataset_id && (
                 <>
-                <h4 className="card-section-title" style={{ marginTop: 0 }}>SpaCy-Trainingsdateien (generiert bei Abruf)</h4>
+                <h4 className="card-section-title">SpaCy training files (generated on request)</h4>
                 <div className="config-panel">
                 <table className="table" style={{ marginBottom: 0 }}>
                   <thead>
                     <tr>
-                      <th>spaCy-Trainingsdateien</th>
-                      <th style={{ width: 240 }}>Aktionen</th>
+                      <th>SpaCy training files</th>
+                      <th style={{ width: 240 }}>Actions</th>
                     </tr>
                   </thead>
                   <tbody>
                     <tr>
-                      <td>config.cfg <span className="stat-label">(Draft: textcat, labels aus Dataset, lang=de)</span></td>
+                      <td>config.cfg <span className="stat-label">(draft: textcat, labels from dataset, lang=de)</span></td>
                       <td>
                         <div className="field-row" style={{ gap: 6, marginBottom: 0 }}>
-                          <a className="button" href={`/api/datasets/${detail.dataset_id}/config-cfg`} target="_blank" rel="noreferrer">Öffnen</a>
+                          <a className="button" href={`/api/datasets/${detail.dataset_id}/config-cfg`} target="_blank" rel="noreferrer">Open</a>
                           <a className="button" href={`/api/datasets/${detail.dataset_id}/config-cfg`} download="config.cfg">Download</a>
                         </div>
                       </td>
                     </tr>
                     <tr>
-                      <td>train.spacy <span className="stat-label">(nur train-Split — DocBin, braucht Render-Worker)</span></td>
+                      <td>train.spacy <span className="stat-label">(train split only — DocBin, requires render worker)</span></td>
                       <td>
                         <div className="field-row" style={{ gap: 6, marginBottom: 0 }}>
                           <a className="button" href={`/api/datasets/${detail.dataset_id}/export/docbin?split=train`} download="train.spacy">Download</a>
@@ -1460,7 +3067,7 @@ export default function DataRuns() {
                       </td>
                     </tr>
                     <tr>
-                      <td>dev.spacy <span className="stat-label">(nur dev-Split — DocBin, braucht Render-Worker)</span></td>
+                      <td>dev.spacy <span className="stat-label">(dev split only — DocBin, requires render worker)</span></td>
                       <td>
                         <div className="field-row" style={{ gap: 6, marginBottom: 0 }}>
                           <a className="button" href={`/api/datasets/${detail.dataset_id}/export/docbin?split=dev`} download="dev.spacy">Download</a>
@@ -1485,14 +3092,14 @@ export default function DataRuns() {
                 if (heads.length === 0) return null;
                 return (
                   <>
-                  <h4 className="card-section-title">Export-Artefakte (JSONL)</h4>
+                  <h4 className="card-section-title">Export artifacts (JSONL)</h4>
                   <div className="config-panel">
                   <table className="table" style={{ marginBottom: 0 }}>
                     <thead>
                       <tr>
-                        <th>Datei</th>
-                        <th>Zeilen</th>
-                        <th style={{ width: 200 }}>Aktionen</th>
+                        <th>File</th>
+                        <th>Rows</th>
+                        <th style={{ width: 200 }}>Actions</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1508,7 +3115,7 @@ export default function DataRuns() {
                                 target="_blank"
                                 rel="noreferrer"
                               >
-                                Öffnen
+                                Open
                               </a>
                               <a
                                 className="button button-primary"
@@ -1519,17 +3126,17 @@ export default function DataRuns() {
                               </a>
                               <button
                                 className="button button-ghost"
-                                title="Datei im Dateimanager anzeigen"
+                                title="Show the file in the file manager"
                                 onClick={() => void revealArtifact(detail.dataset_id!, h.head)}
                               >
-                                Anzeigen
+                                Show
                               </button>
                               <button
                                 className="button button-ghost"
-                                title="Dateipfad in die Zwischenablage kopieren"
+                                title="Copy the file path to the clipboard"
                                 onClick={() => void copyArtifactPath(detail.dataset_id!, h.head)}
                               >
-                                Pfad
+                                Path
                               </button>
                             </div>
                           </td>
@@ -1544,12 +3151,12 @@ export default function DataRuns() {
 
               {detail.results && Object.keys(detail.results).length > 0 ? (
                 <>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 4 }}>
-                  <h4 className="card-section-title" style={{ margin: 0 }}>Ausführungs-Protokoll</h4>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 14, marginBottom: 4 }}>
+                  <h4 className="card-section-title" style={{ margin: 0 }}>Execution log</h4>
                   <div style={{ display: "flex", gap: 6 }}>
-                    <button className="button button-ghost" onClick={() => void copyLog()}>Kopieren</button>
-                    <button className="button button-ghost" onClick={() => void revealLogFile()}>Als Datei öffnen</button>
-                    <button className="button button-ghost" onClick={() => void copyLogPath()}>Pfad</button>
+                    <button className="button button-ghost" onClick={() => void copyLog()}>Copy</button>
+                    <button className="button button-ghost" onClick={() => void revealLogFile()}>Open as file</button>
+                    <button className="button button-ghost" onClick={() => void copyLogPath()}>Path</button>
                   </div>
                 </div>
                 <div
@@ -1559,7 +3166,7 @@ export default function DataRuns() {
                     fontSize: 13,
                     background: "var(--color-bg, #14161a)",
                     border: "1px solid var(--color-border-strong)",
-                    borderRadius: "var(--radius-md)",
+                    borderRadius: "var(--radius-sm)",
                     padding: 12,
                     maxHeight: 320,
                     overflow: "auto",
@@ -1594,12 +3201,12 @@ export default function DataRuns() {
                       </details>
                     ))}
                   {!detail.results["errors"] && (
-                    <div style={{ color: "var(--color-success)" }}>[OK] alle Stages abgeschlossen</div>
+                    <div style={{ color: "var(--color-success)" }}>[OK] all stages completed</div>
                   )}
                 </div>
                 </>
               ) : (
-                <div className="empty-state">Noch nicht ausgeführt — „Speichern + Ausführen" oben.</div>
+                <div className="empty-state">Not executed yet — use “Save + execute” above.</div>
               )}
               {actionNote && (
                 <p className="stat-label" style={{ marginTop: 8 }}>{actionNote}</p>

@@ -97,7 +97,7 @@ export default function TerminalDock({
       <div className="dock-header">
         <h3>Terminal</h3>
         <span className="badge badge-neutral">workspace shell</span>
-        <button className="button button-ghost" onClick={onClose} aria-label="Close terminal dock">
+        <button className="button button-ghost dock-header-close" onClick={onClose} aria-label="Close terminal dock">
           Hide
         </button>
       </div>

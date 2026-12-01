@@ -173,6 +173,8 @@ export type DataRun = {
   status: "draft" | "completed" | "failed" | "running";
   stages: DataRunStage[];
   dataset_id: string | null;
+  /** User-facing version for export folder naming (missing on old caches → treat as 1). */
+  version?: number;
   results: Record<string, unknown>;
   created_at: string;
   updated_at: string;
@@ -341,7 +343,7 @@ export const api = {
     }),
   updateDataRun: (
     id: string,
-    patch: { name?: string; session_id?: string; stages?: DataRunStage[] },
+    patch: { name?: string; session_id?: string; stages?: DataRunStage[]; version?: number },
   ) => request<DataRun>("PUT", `/api/data-runs/${id}`, patch),
   deleteDataRun: (id: string) => request<void>("DELETE", `/api/data-runs/${id}`),
   executeDataRun: (id: string) => request<DataRun>("POST", `/api/data-runs/${id}/execute`),
@@ -387,11 +389,19 @@ export const api = {
     messages: Array<{ role: "user" | "assistant"; content: string }>,
     onEvent: (event: AssistantStreamEvent) => void,
     providerId: string = "",
+    thinking: string = "",
+    signal?: AbortSignal,
   ) =>
     streamNdjson(
       "/api/assistant/turn",
-      { provider_id: providerId, profile_id: profileId, messages },
+      {
+        provider_id: providerId,
+        profile_id: profileId,
+        messages,
+        ...(thinking ? { thinking } : {}),
+      },
       onEvent,
+      signal,
     ),
   assistantProposals: () =>
     request<{ proposals: AssistantProposal[] }>("GET", "/api/assistant/proposals"),
@@ -454,11 +464,13 @@ async function streamNdjson(
   path: string,
   body: unknown,
   onEvent: (event: AssistantStreamEvent) => void,
+  signal?: AbortSignal,
 ): Promise<void> {
   const res = await fetch(`${BASE}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    signal,
   });
   if (!res.ok) {
     let detail = res.statusText;

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { api, Run } from "../api/client";
+import { shortDate, statusBadge } from "../format";
 
 type TextRow = { text: string; label: string; dataset: string; datasetId: string };
 
@@ -147,8 +148,19 @@ export default function Dashboard() {
         <div className="page-header">
           <h1>Dashboard</h1>
         </div>
-        <div className="empty-state">
-          <h3>Loading…</h3>
+        <div className="card-grid">
+          {[0, 1, 2, 3].map((i) => (
+            <div className="card" key={i}>
+              <div className="skeleton" style={{ height: 28, width: 56 }} />
+              <div className="skeleton" style={{ width: "65%" }} />
+            </div>
+          ))}
+        </div>
+        <div className="card">
+          <div className="skeleton" style={{ height: 16, width: 180 }} />
+          <div className="skeleton" style={{ width: "45%", marginTop: 16 }} />
+          <div className="skeleton" style={{ width: "70%", marginTop: 10 }} />
+          <div className="skeleton" style={{ width: "55%", marginTop: 10 }} />
         </div>
       </div>
     );
@@ -171,7 +183,15 @@ export default function Dashboard() {
       <div className="card-grid">
         <div className="card">
           <p className="stat-value">{c.runs_total}</p>
-          <p className="stat-label">Runs ({c.runs_running} running · {c.runs_completed} done · {c.runs_failed} failed{c.runs_stalled ? ` · ${c.runs_stalled} stalled` : ""})</p>
+          <p className="stat-label">Runs</p>
+          <div className="stat-chips">
+            <span className="badge badge-primary">{c.runs_running} running</span>
+            <span className="badge badge-success">{c.runs_completed} done</span>
+            <span className="badge badge-danger">{c.runs_failed} failed</span>
+            {c.runs_stalled ? (
+              <span className="badge badge-warning">{c.runs_stalled} stalled</span>
+            ) : null}
+          </div>
         </div>
         <div className="card">
           <p className="stat-value">{c.sessions}</p>
@@ -188,7 +208,7 @@ export default function Dashboard() {
       </div>
 
       <div className="card" style={{ marginBottom: 12 }}>
-        <h3 style={{ marginTop: 0 }}>Recent runs</h3>
+        <h3 className="card-title">Recent runs</h3>
         <table className="table">
           <thead>
             <tr>
@@ -206,21 +226,9 @@ export default function Dashboard() {
                   <Link to={`/runs/${run.id}`}>{run.name}</Link>
                 </td>
                 <td>
-                  <span
-                    className={`badge badge-${
-                      shownStatus === "completed"
-                        ? "success"
-                        : shownStatus === "failed"
-                          ? "danger"
-                          : shownStatus === "running"
-                            ? "primary"
-                            : "neutral"
-                    }`}
-                  >
-                    {shownStatus}
-                  </span>
+                  <span className={statusBadge(shownStatus)}>{shownStatus}</span>
                 </td>
-                <td>{new Date(run.created_at).toLocaleString()}</td>
+                <td>{shortDate(run.created_at)}</td>
               </tr>
               );
             })}
@@ -235,7 +243,7 @@ export default function Dashboard() {
 
       {metrics.length > 0 && (
         <div className="card" style={{ marginBottom: 12 }}>
-          <h3 style={{ marginTop: 0 }}>Metric series of recent runs</h3>
+          <h3 className="card-title">Metric series of recent runs</h3>
           <table className="table">
             <thead>
               <tr>
@@ -254,10 +262,10 @@ export default function Dashboard() {
                       <Link to={`/runs/${m.run.id}`}>{m.run.name}</Link>
                     </td>
                     <td>{m.name}</td>
-                    <td>{m.points.length}</td>
-                    <td>
+                    <td className="num">{m.points.length}</td>
+                    <td className="num">
                       {last ? Number(last.y.toFixed(4)) : "—"}{" "}
-                      <span style={{ color: "var(--color-text-muted)" }}>
+                      <span style={{ color: "var(--color-text-muted)", fontFamily: "var(--font-sans)" }}>
                         @ step {last?.x}
                       </span>
                     </td>
@@ -285,7 +293,7 @@ export default function Dashboard() {
               {texts.map((t, i) => (
                 <tr key={i}>
                   <td style={{ maxWidth: 320, overflow: "hidden", textOverflow: "ellipsis" }}>{t.text}</td>
-                  <td>{t.label}</td>
+                  <td>{t.label ? <span className="badge badge-neutral">{t.label}</span> : ""}</td>
                   <td>{t.dataset}</td>
                   <td>
                     <Link className="button button-ghost" to={`/visualize?text=${encodeURIComponent(t.text)}`}>
@@ -301,7 +309,7 @@ export default function Dashboard() {
 
       {data.params.length > 0 && hparamKeys.length > 0 && (
         <div className="card">
-          <h3 style={{ marginTop: 0 }}>Params comparison</h3>
+          <h3 className="card-title">Params comparison</h3>
           <table className="table">
             <thead>
               <tr>
@@ -320,7 +328,7 @@ export default function Dashboard() {
                       <Link to={`/runs/${p.id}`}>{p.name}</Link>
                     </td>
                     {hparamKeys.map((k) => (
-                      <td key={k}>{flat[k] ?? "—"}</td>
+                      <td key={k} className="num">{flat[k] ?? "—"}</td>
                     ))}
                   </tr>
                 );

@@ -223,6 +223,16 @@ pub struct InputFields {
     pub predicate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object: Option<String>,
+    /// Span annotations as found in the source: list of [start, end, label]
+    /// triplets (or {start,end,label} objects). Consumed by the spancat/ner
+    /// export paths; structurally untouched otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spans: Option<serde_json::Value>,
+    /// Multi-label class labels (textcat multi_label): every positive label
+    /// for the item. The canonical kebab-case `label` stays authoritative for
+    /// single-label pipelines and equals the first entry for multi-label ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
 }
 
 /// Audit-trail entry for a data item.
@@ -361,6 +371,9 @@ pub struct DataRun {
     pub stages: serde_json::Value,
     /// Dataset holding the produced items.
     pub dataset_id: Option<String>,
+    /// User-facing version of the run (export folder naming: `{slug}_v{version}_r{repeat}_{ts}`).
+    #[serde(default)]
+    pub version: u32,
     /// Per-stage execution results (counts, skipped, artifacts).
     pub results: serde_json::Value,
     pub created_at: DateTime<Utc>,

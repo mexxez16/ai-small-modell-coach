@@ -138,6 +138,7 @@ CREATE TABLE IF NOT EXISTS data_runs (
     status TEXT NOT NULL DEFAULT 'draft',
     stages TEXT NOT NULL DEFAULT '[]',
     dataset_id TEXT,
+    version INTEGER NOT NULL DEFAULT 1,
     results TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -225,6 +226,25 @@ impl SqliteStore {
         };
         if !has_tags_column {
             conn.execute_batch("ALTER TABLE datasets ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'")?;
+        }
+        // Additive migration (older dbs): data_runs.version column.
+        {
+            let has_version_column = {
+                let stmt = conn.prepare("PRAGMA table_info(data_runs)").ok();
+                let mut found = false;
+                if let Some(mut stmt) = stmt {
+                    let names: Vec<String> = stmt
+                        .query_map([], |row| row.get::<_, String>(1))
+                        .ok()
+                        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                        .unwrap_or_default();
+                    found = names.iter().any(|c| c == "version");
+                }
+                found
+            };
+            if !has_version_column {
+                conn.execute_batch("ALTER TABLE data_runs ADD COLUMN version INTEGER NOT NULL DEFAULT 1")?;
+            }
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(SqliteStore {
@@ -355,6 +375,7 @@ fn data_run_from_row(row: &rusqlite::Row) -> Result<DataRun> {
         status: row.get(3)?,
         stages: json_col(row.get(4)?)?,
         dataset_id: row.get(5)?,
+        version: row.get::<_, i64>(9)?.clamp(1, i64::MAX) as u32,
         results: json_col(row.get(6)?)?,
         created_at: str_to_ts(row.get(7)?)?,
         updated_at: str_to_ts(row.get(8)?)?,
@@ -546,7 +567,7 @@ impl Storage for SqliteStore {
             "conversion_jobs": collect(&*conn, JOB_COLS, "conversion_jobs", job_from_row)?,
             "models": collect(&*conn, "id, name, path, kind, run_id, notes, created_at", "models", model_entry_from_row)?,
             "data_sessions": collect(&*conn, "id, name, notes, created_at, updated_at", "data_sessions", data_session_from_row)?,
-            "data_runs": collect(&*conn, "id, session_id, name, status, stages, dataset_id, results, created_at, updated_at", "data_runs", data_run_from_row)?,
+            "data_runs": collect(&*conn, "id, session_id, name, status, stages, dataset_id, results, created_at, updated_at, version", "data_runs", data_run_from_row)?,
         }))
     }
 
@@ -1396,10 +1417,10 @@ impl Storage for SqliteStore {
     fn put_data_run(&self, run: DataRun) -> Result<DataRun> {
         let conn = self.lock()?;
         conn.execute(
-            "INSERT INTO data_runs (id, session_id, name, status, stages, dataset_id, results, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO data_runs (id, session_id, name, status, stages, dataset_id, version, results, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET session_id=?2, name=?3, status=?4, stages=?5,
-               dataset_id=?6, results=?7, updated_at=?9",
+               dataset_id=?6, version=?7, results=?8, updated_at=?10",
             params![
                 run.id,
                 run.session_id,
@@ -1407,6 +1428,7 @@ impl Storage for SqliteStore {
                 run.status,
                 ser(&run.stages),
                 run.dataset_id,
+                run.version as i64,
                 ser(&run.results),
                 ts_to_str(&run.created_at),
                 ts_to_str(&run.updated_at)
@@ -1418,7 +1440,7 @@ impl Storage for SqliteStore {
     fn get_data_run(&self, id: &str) -> Result<DataRun> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT id, session_id, name, status, stages, dataset_id, results, created_at, updated_at
+            "SELECT id, session_id, name, status, stages, dataset_id, results, created_at, updated_at, version
              FROM data_runs WHERE id = ?1",
             params![id],
             wrap(data_run_from_row),
@@ -1430,7 +1452,7 @@ impl Storage for SqliteStore {
     fn list_data_runs(&self, session_id: Option<&str>) -> Result<Vec<DataRun>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, name, status, stages, dataset_id, results, created_at, updated_at
+            "SELECT id, session_id, name, status, stages, dataset_id, results, created_at, updated_at, version
              FROM data_runs WHERE (?1 IS NULL OR session_id = ?1) ORDER BY created_at DESC",
         )?;
         let rows = stmt

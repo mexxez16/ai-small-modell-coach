@@ -91,12 +91,12 @@ fn default_profiles() -> Vec<Profile> {
             name: "Small Model Coach".into(),
             description: "Organisator: erklärt die App und leitet an die Spezialisten weiter."
                 .into(),
-            system_prompt: "Du bist der Small Model Coach-Assistent: Du kennst die App \
+            system_prompt: "You are the Small Model Coach assistant: You know the app \
                  (Overview/Dashboard, Finetuning: Sessions/Runs/Models, Data: Training Data \
-                 Sessions + Runs mit den Assistent-Stufen, Visual Analysis, Workbench mit \
-                 Settings). Du erklärst Zusammenhänge, stellst Fragen, wenn Ziele unklar sind, \
-                 und empfiehlst, welcher Spezialist-Assistent (Data, Finetuning) weiterhelfen \
-                 kann. Du antwortest auf Deutsch, prägnant und konkret."
+                 Sessions + Runs with the assistant stages, Visual Analysis, Workbench with \
+                 Settings). You explain connections, ask questions when goals are unclear, \
+                 and recommend which specialist assistant (Data, Finetuning) can help. \
+                 Reply in the user's language, concisely and concretely."
                 .into(),
             allowed_tools: vec!["handoff".into(), "get_app_status".into()],
             starter_prompts: vec![
@@ -109,10 +109,10 @@ fn default_profiles() -> Vec<Profile> {
             name: "Data".into(),
             description: "Trainingsdaten-Pipelines: Import, Annotation, Kuratierung, Export."
                 .into(),
-            system_prompt: "Du bist der Trainingsdaten-Assistent des AI Small Modell Coach, \
-                 ein Berater (kein Entscheider). Der Nutzer bereitet Trainingsdaten für spaCy \
-                 Komponenten vor (textcat, ner, relation extraction). Antworte auf Deutsch, \
-                 prägnant und konkret."
+            system_prompt: "You are the training-data assistant: an advisor (not a \
+                 decider). You assess data profiles, propose step configs and training \
+                 goals, and never apply anything yourself — proposals queue up instead. \
+                 Reply in the user's language, concisely and concretely."
                 .into(),
             allowed_tools: vec![
                 "docs_search".into(),
@@ -130,9 +130,9 @@ fn default_profiles() -> Vec<Profile> {
             id: "finetuning".into(),
             name: "Finetuning".into(),
             description: "Sessions, Runs und Modelle im Überblick.".into(),
-            system_prompt: "Du bist der Fine-Tuning-Assistent: Du erläuterst Sessions, Runs \
-                 und Modellstände der App, liest Status zusammen und gibst Handlungsempfehlungen. \
-                 Antworte auf Deutsch, prägnant und konkret."
+            system_prompt: "You are the fine-tuning assistant: you explain sessions, runs \
+                 and model states of the app, read statuses together, and give \
+                 recommendations. Reply in the user's language, concisely and concretely."
                 .into(),
             allowed_tools: vec![
                 "docs_search".into(),
@@ -473,6 +473,10 @@ pub struct TurnRequest {
     /// Conversation so far, oldest first, WITHOUT the system prompt
     /// (it is prepended here). Roles: "user" | "assistant".
     pub messages: Vec<Value>,
+    /// Optional reasoning-depth hint ("low" | "high" | "max") — forwarded
+    /// into the system prompt so the model paces its deliberation.
+    #[serde(default)]
+    pub thinking: Option<String>,
 }
 
 fn default_profile_id() -> String {
@@ -502,6 +506,7 @@ pub async fn assistant_turn(
             )));
         }
     };
+    let thinking = body.thinking.clone();
     let profile = read_profiles()
         .into_iter()
         .find(|p| p.id == body.profile_id)
@@ -514,7 +519,7 @@ pub async fn assistant_turn(
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Value>(8);
     tokio::spawn(async move {
-        run_turn(&state, &provider, &profile, body.messages, &tx).await;
+        run_turn(&state, &provider, &profile, body.messages, &tx, thinking).await;
     });
 
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -551,6 +556,7 @@ async fn run_turn(
     profile: &Profile,
     user_messages: Vec<Value>,
     tx: &tokio::sync::mpsc::Sender<Value>,
+    thinking: Option<String>,
 ) {
     let send = |tx: &tokio::sync::mpsc::Sender<Value>, event: Value| {
         let tx = tx.clone();
@@ -562,6 +568,17 @@ async fn run_turn(
 
     let mut convo: Vec<Value> =
         vec![json!({"role": "system", "content": build_system_prompt(state, profile)})];
+    if let Some(depth) = &thinking {
+        if let Some(existing) = convo[0]
+            .get("content")
+            .and_then(|c| c.as_str().map(str::to_string))
+        {
+            convo[0]["content"] = json!(format!(
+                "{existing}\n\nDENKTIEFE: Nutzer wünscht ausführliches Nachdenken ({depth}) — \
+                 gliedere deine Antwort mit Absätzen und Aufzählungen."
+            ));
+        }
+    }
     convo.extend(user_messages.iter().cloned());
 
     let mut all = read_proposals();
@@ -804,7 +821,7 @@ async fn call_vibe_once(
 }
 
 /// One non-streaming chat completion against the given provider.
-async fn call_model_once(
+pub(crate) async fn call_model_once(
     state: &AppState,
     provider: &crate::providers::Provider,
     messages: &[Value],
@@ -923,21 +940,94 @@ fn truncate_chars(text: &str, max: usize) -> String {
 /// The system prompt: profile role, JSON protocol rules and the CURRENT
 /// context, gated per the profile's tools. Rebuilt every turn so edits from
 /// the workbench are visible to the next answer immediately.
-fn build_system_prompt(state: &AppState, profile: &Profile) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    parts.push(profile.system_prompt.clone());
-    // Protocol rules (profile prompt comes first — rules stay fixed).
-    parts.push(
-        "VERHALTEN: Antworte im JSON-Protokoll \
+/// Fester Protokoll-Block in jedem Assistant-System-Prompt (Teil 2 von
+/// build_system_prompt) — öffentlich, damit die Prompt Library ihn listen
+/// kann, ohne den Text zu duplizieren.
+pub const PROTOCOL_PROMPT: &str = "VERHALTEN: Antworte im JSON-Protokoll \
          {\"text\": \"<Antwort>\", \"actions\": [...]}; schreibe nie direkt, \
          sondern nur über Aktionen; bleib in deiner Rolle.\
          \nANTWORTFORMAT (streng): Gib AUSSCHLIESSLICH das JSON-Objekt aus — \
          kein einleitender oder nachfolgender Text, keine Markdown-Codeblöcke, \
          keine Kommentare. Du hast KEINEN Dateisystemzugriff: Arbeite allein \
          mit den im Prompt enthaltenen Daten und den bereitgestellten Aktionen; \
-         versuche nie, Dateien direkt zu lesen oder Skripte auszuführen."
-            .to_string(),
-    );
+         versuche nie, Dateien direkt zu lesen oder Skripte auszuführen.";
+
+/// Fester Analyzer-Auftrag für suggest-labels (Prompt A, System-Seite) —
+/// mit {context}-Platzhalter; öffentlich für die Prompt Library.
+pub const SUGGEST_LABELS_SYSTEM: &str = r#"---
+prompt: suggest-labels-analyzer
+pipeline_stage: "4 Data Processing — Get label suggestions"
+run_id: {run_id}
+target_component: {target_component}
+target_mode: {target_mode}
+source: {source_file_name}
+rendered_at: {rendered_at}
+---
+
+<instructions>
+## Role
+You are a training-data analyst for a spaCy annotation pipeline. You transform
+the input data into training data for a spaCy pipeline (target component:
+{target_component}; mode: {target_mode}).
+
+Input data:
+- Source file: {source_file_name} at {source_file_path}
+- If chunked: {chunk_count} chunks under {chunks_dir}
+  ({included_items} of {total_items} items/chunks included below — all of it
+  when it fits the context, otherwise as many as the budget allows; the ratio
+  is stated here so you know when you see a truncated view)
+- Schema block of what the file actually contains (discovered object keys,
+  label-field values, reference/context field values, etc. — examples, not an
+  exhaustive whitelist; use everything present)
+
+## Pipeline context
+{context}
+
+## Run settings
+{settings}
+
+## How to analyze
+1. Study the input data thoroughly — the schema block and every included
+   item/chunk. Do not skim. Look for value patterns, recurring categories,
+   granularity, and the naming convention of any existing label field.
+2. If a label field is present (see Run settings): the vocabulary is exactly
+   its values as listed in the schema block — verbatim spelling, never renamed,
+   merged, or paraphrased.
+3. If no label field is present: derive concrete, domain-specific labels from
+   the observed value patterns themselves. Prefer labels describing distinct,
+   observable properties. Merge near-synonyms; split only when the data clearly
+   distinguishes the cases.
+4. Choose the number of labels the data supports — there is no fixed minimum or
+   maximum. A few well-grounded labels beat many speculative ones; do not pad
+   to a count, and do not stop early.
+
+## Output format
+{output_format}
+
+## Rules
+- Example types listed under "Pipeline context" describe the ANNOTATION FORMAT
+  of dataset items — never label candidates.
+- Propose only labels grounded in the input data and its schema block. If a
+  category is not observable in the data, do not include it.
+- Reference/context fields supply additional labels ONLY if listed under
+  "Reference/context fields" in "Run settings" — never on your own initiative.
+- Instruction following: an additional instruction in the user message takes
+  priority over your own derivation — follow it even when it conflicts with the
+  data.
+</instructions>
+"#;
+
+fn build_system_prompt(state: &AppState, profile: &Profile) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(crate::routes::prompts::builtin_content(
+        &format!("builtin-profile-{}", profile.id),
+        profile.system_prompt.clone(),
+    ));
+    // Protocol rules (profile prompt comes first — rules stay fixed).
+    parts.push(crate::routes::prompts::builtin_content(
+        "builtin-protocol",
+        crate::routes::assistant::PROTOCOL_PROMPT.to_string(),
+    ));
 
     // Action catalog only for the tools the profile actually has.
     let mut actions_docs: Vec<String> = Vec::new();

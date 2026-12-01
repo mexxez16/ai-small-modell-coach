@@ -15,12 +15,12 @@ export default function Images() {
   }, []);
 
   return (
-    <div>
+    <div className="page-stack">
       <div className="page-header">
         <h1>Images</h1>
         <p>Image artifacts (training-time renders) attached to runs.</p>
       </div>
-      {error && <p className="stat-label">{error}</p>}
+      {error && <p className="form-error">{error}</p>}
       {items.length === 0 ? (
         <div className="empty-state">
           <h3>No image artifacts yet</h3>
@@ -40,7 +40,7 @@ export default function Images() {
                 <img
                   src={`data:image/png;base64,${item.png_base64}`}
                   alt={String(item.name ?? "")}
-                  style={{ maxWidth: "100%", borderRadius: 6 }}
+                  className="viz-image"
                 />
               )}
             </div>

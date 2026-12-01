@@ -32,6 +32,19 @@ pub struct Provider {
     pub api_key: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// Model context window in tokens (e.g. Ollama num_ctx). Used to derive
+    /// prompt budgets (label-value cap, sample size, chunking threshold).
+    #[serde(default = "default_num_ctx")]
+    pub num_ctx: u32,
+}
+
+fn default_num_ctx() -> u32 {
+    8192
+}
+
+/// Public wrapper so other modules can use it as a serde default.
+pub fn default_num_ctx_pub() -> u32 {
+    default_num_ctx()
 }
 
 impl Provider {
@@ -162,6 +175,7 @@ pub fn new_provider(
         id: coach_core::model::new_id(),
         name,
         kind,
+        num_ctx: default_num_ctx(),
         base_url,
         api_key,
         model,

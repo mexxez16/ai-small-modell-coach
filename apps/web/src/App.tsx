@@ -2,8 +2,8 @@
 import "./styles/tokens.css";
 import "./styles/app.css";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { BrowserRouter, NavLink, Route, Routes, useNavigate } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { BrowserRouter, NavLink, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 
 import Dashboard from "./pages/Dashboard";
 import RunDetail from "./pages/RunDetail";
@@ -14,11 +14,12 @@ import TrainingData from "./pages/TrainingData";
 import DataSessions from "./pages/DataSessions";
 import DataSessionDetail from "./pages/DataSessionDetail";
 import DataRuns from "./pages/DataRuns";
+import PromptLibrary from "./pages/PromptLibrary";
 import Visualize from "./pages/Visualize";
 import Images from "./pages/Images";
 import Settings from "./pages/Settings";
 import Assistant from "./pages/Assistant";
-import CommandPalette from "./components/CommandPalette";
+import CommandPalette, { type PaletteItem } from "./components/CommandPalette";
 import ChatDock from "./components/ChatDock";
 import TerminalDock from "./components/TerminalDock";
 import {
@@ -50,6 +51,8 @@ const NAV_SECTIONS: Array<{ section: string; items: Array<{ to: string; label: s
     items: [
       { to: "/training-data/sessions", label: "Training Data Sessions" },
       { to: "/training-data/runs", label: "Training Data Runs" },
+      { to: "/training-data/sources", label: "Training Data Sources" },
+      { to: "/training-data/prompts", label: "Prompt Library" },
     ],
   },
   {
@@ -62,7 +65,7 @@ const NAV_SECTIONS: Array<{ section: string; items: Array<{ to: string; label: s
   {
     section: "Settings",
     items: [
-      { to: "/assistant", label: "Assistenten" },
+      { to: "/assistant", label: "Assistants" },
       { to: "/settings", label: "General" },
     ],
   },
@@ -122,7 +125,7 @@ function usePersistedNumber(key: string, initial: number): [number, (n: number) 
   return [value, set];
 }
 
-function Sidebar({ onOpenChat }: { onOpenChat: (sessionId: string) => void }) {
+function Sidebar({ onOpenChat, onHide }: { onOpenChat: (sessionId: string) => void; onHide: () => void }) {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [now, setNow] = useState<number>(() => Date.now());
   const [filter, setFilter] = useState("");
@@ -150,6 +153,15 @@ function Sidebar({ onOpenChat }: { onOpenChat: (sessionId: string) => void }) {
     <nav className="sidebar" aria-label="Main navigation">
       <div className="sidebar-brand">
         <span>Small Model Coach</span>
+        <button
+          className="button button-ghost"
+          title="Hide sidebar"
+          aria-label="Hide sidebar"
+          onClick={onHide}
+          style={{ marginLeft: "auto", padding: "2px 8px" }}
+        >
+          «
+        </button>
       </div>
       {NAV_SECTIONS.map((group) => (
         <div key={group.section} data-domain={group.section.toLowerCase()}>
@@ -170,13 +182,13 @@ function Sidebar({ onOpenChat }: { onOpenChat: (sessionId: string) => void }) {
         <div className="sidebar-section">Chats</div>
         <input
           className="text-input sidebar-chat-filter"
-          placeholder="Chats filtern…"
+          placeholder="Filter chats…"
           value={filter}
           onChange={(event) => setFilter(event.target.value)}
         />
         {visible.length === 0 && (
           <div className="sidebar-chat-item is-empty">
-            {sessions.length === 0 ? "Noch keine Chats." : "Kein Treffer."}
+            {sessions.length === 0 ? "No chats yet." : "No match."}
           </div>
         )}
         {visible.map((session) => {
@@ -194,7 +206,7 @@ function Sidebar({ onOpenChat }: { onOpenChat: (sessionId: string) => void }) {
               </button>
               <button
                 className="sidebar-chat-delete"
-                aria-label={`Chat löschen: ${session.title}`}
+                aria-label={`Delete chat: ${session.title}`}
                 onClick={() => deleteSession(session.id)}
               >
                 ×
@@ -208,7 +220,9 @@ function Sidebar({ onOpenChat }: { onOpenChat: (sessionId: string) => void }) {
 }
 
 function TopBar({
-  onOpenPalette,
+  navHidden,
+  onToggleNav,
+  items,
   theme,
   toggleTheme,
   chatOpen,
@@ -216,7 +230,9 @@ function TopBar({
   terminalOpen,
   toggleTerminal,
 }: {
-  onOpenPalette: () => void;
+  navHidden: boolean;
+  onToggleNav: () => void;
+  items: PaletteItem[];
   theme: string;
   toggleTheme: () => void;
   chatOpen: boolean;
@@ -224,10 +240,83 @@ function TopBar({
   terminalOpen: boolean;
   toggleTerminal: () => void;
 }) {
+  const searchRef = useRef<HTMLDivElement>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [query, setQuery] = useState("");
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    const onDown = (event: PointerEvent) => {
+      if (searchRef.current && !searchRef.current.contains(event.target as Node)) {
+        setSearchOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onDown);
+    return () => document.removeEventListener("pointerdown", onDown);
+  }, [searchOpen]);
+
+  const filtered = query.trim()
+    ? items.filter((item) => item.label.toLowerCase().includes(query.trim().toLowerCase()))
+    : items;
+
   return (
     <header className="topbar">
-      <button className="search-button" onClick={onOpenPalette}>
-        Search or jump to… <kbd>Ctrl K</kbd>
+      <div className="search-wrap" ref={searchRef}>
+        <button
+          className="search-button"
+          aria-expanded={searchOpen}
+          aria-haspopup="listbox"
+          onClick={() => setSearchOpen((open) => !open)}
+        >
+          Search or jump to… <kbd>Ctrl K</kbd>
+        </button>
+        {searchOpen && (
+          <div className="search-menu">
+            <input
+              className="text-input"
+              autoFocus
+              placeholder="Search pages…"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  setSearchOpen(false);
+                  return;
+                }
+                if (event.key === "Enter" && filtered[0]) {
+                  filtered[0].action();
+                  setSearchOpen(false);
+                  setQuery("");
+                }
+              }}
+            />
+            <div className="command-list" role="listbox">
+              {filtered.map((item) => (
+                <button
+                  key={item.label}
+                  className="command-item"
+                  onClick={() => {
+                    item.action();
+                    setSearchOpen(false);
+                    setQuery("");
+                  }}
+                >
+                  {item.label}
+                </button>
+              ))}
+              {filtered.length === 0 && <div className="empty-state">No matches.</div>}
+            </div>
+          </div>
+        )}
+      </div>
+      <button
+        className="button button-ghost"
+        title={navHidden ? "Show sidebar" : "Hide sidebar"}
+        aria-label="Toggle sidebar"
+        onClick={onToggleNav}
+      >
+        {navHidden ? "»" : "«"}
       </button>
       <div className="topbar-right">
         <button
@@ -262,6 +351,24 @@ function App() {
   const [terminalHeight, setTerminalHeight] = usePersistedNumber(TERMINAL_HEIGHT_KEY, 300);
   // Sidebar CHATS click: bump counter forces an effect run even for repeats.
   const [chatDemand, setChatDemand] = useState<{ sessionId: string; n: number } | null>(null);
+  // Left sidebar hidden via its own button; restore over the topbar toggle.
+  const [navHidden, setNavHidden] = useState<boolean>(() => localStorage.getItem("coach.navHidden") === "1");
+  const location = useLocation();
+  const toggleNav = () => {
+    setNavHidden((v) => {
+      localStorage.setItem("coach.navHidden", v ? "0" : "1");
+      return !v;
+    });
+  };
+
+  // Domain tint of the h1 page titles — mirrors the sidebar section hue.
+  const pageTitleDomain = location.pathname.startsWith("/training-data")
+    ? "data"
+    : ["/runs", "/sessions", "/models"].some(
+        (p) => location.pathname === p || location.pathname.startsWith(p + "/"),
+      )
+      ? "finetuning"
+      : undefined;
   const navigate = useNavigate();
 
   const startResizeChat = useCallback(
@@ -328,6 +435,7 @@ function App() {
       className={`app-shell${anyDock ? " has-docks" : ""}`}
       data-chat-open={chatOpen}
       data-terminal-open={terminalOpen}
+      data-nav-hidden={navHidden ? "true" : "false"}
       style={
         {
           "--coach-dock-width": `${chatWidth}px`,
@@ -335,14 +443,19 @@ function App() {
         } as React.CSSProperties
       }
     >
-      <Sidebar
-        onOpenChat={(sessionId) => {
-          if (!chatOpen) toggleChat();
-          setChatDemand((d) => ({ sessionId, n: (d?.n ?? 0) + 1 }));
-        }}
-      />
+      {!navHidden && (
+        <Sidebar
+          onHide={() => toggleNav()}
+          onOpenChat={(sessionId) => {
+            if (!chatOpen) toggleChat();
+            setChatDemand((d) => ({ sessionId, n: (d?.n ?? 0) + 1 }));
+          }}
+        />
+      )}
       <TopBar
-        onOpenPalette={() => setPaletteOpen(true)}
+        navHidden={navHidden}
+        onToggleNav={toggleNav}
+        items={items}
         theme={theme}
         toggleTheme={toggleTheme}
         chatOpen={chatOpen}
@@ -350,7 +463,9 @@ function App() {
         terminalOpen={terminalOpen}
         toggleTerminal={toggleTerminal}
       />
-      <main className="content">
+      {/* Domain tint: page h1 follows the sidebar section hue (data /
+          finetuning); neutral sections keep the default color. */}
+      <main className="content" data-domain={pageTitleDomain}>
         <Routes>
         <Route path="/" element={<Dashboard />} />
         <Route path="/runs/:runId" element={<RunDetail />} />
@@ -358,10 +473,12 @@ function App() {
         <Route path="/runs" element={<Runs />} />
         <Route path="/models" element={<ModelsPage />} />
         <Route path="/training-data" element={<TrainingData mode="runs" />} />
+        <Route path="/training-data/sources" element={<TrainingData mode="runs" />} />
         <Route path="/training-data/sessions" element={<DataSessions />} />
         <Route path="/training-data/sessions/:id" element={<DataSessionDetail />} />
         <Route path="/training-data/runs" element={<DataRuns />} />
         <Route path="/training-data/runs/:runId" element={<DataRuns />} />
+        <Route path="/training-data/prompts" element={<PromptLibrary />} />
         <Route path="/visualize" element={<Visualize />} />
         <Route path="/images" element={<Images />} />
         <Route path="/settings" element={<Settings />} />

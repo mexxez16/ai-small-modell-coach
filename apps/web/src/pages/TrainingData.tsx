@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import HelpBubble from "../components/HelpBubble";
+import CodeEditor from "../components/CodeEditor";
 import { api } from "../api/client";
-import ReviewDeck from "../components/ReviewDeck";
 
 type DataItem = {
   id: string;
@@ -19,25 +19,6 @@ type DataItem = {
   assignee?: string | null;
   notes?: string | null;
   updated_at: string;
-};
-
-type Job = {
-  id: string;
-  dataset_id: string;
-  status: string;
-  params: { dev_ratio?: number; seed?: number };
-  artifacts: Array<{ sha256?: string; note?: string }>;
-  stats: { train?: number; dev?: number; eval?: number; total_items?: number; approved_items?: number };
-  created_at: string;
-};
-
-type HistoryEntry = {
-  id: string;
-  timestamp: string;
-  actor: string;
-  field: string;
-  old_value: unknown;
-  new_value: unknown;
 };
 
 const STATUSES = ["raw", "curated", "approved", "rejected"];
@@ -62,13 +43,9 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
   >([]);
   const [active, setActive] = useState<string>("");
   const [items, setItems] = useState<DataItem[]>([]);
-  const [jobs, setJobs] = useState<Job[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [historyFor, setHistoryFor] = useState<DataItem | null>(null);
   const [sessionCounts, setSessionCounts] = useState<Record<string, { total: number; curated: number }>>({});
   const [searchParams] = useSearchParams();
-  const [history, setHistory] = useState<HistoryEntry[]>([]);
-  const [devRatio, setDevRatio] = useState("0.2");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -87,13 +64,9 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
   const [annotationLabels, setAnnotationLabels] = useState("");
   const [annotationInstruction, setAnnotationInstruction] = useState("");
   const [busy, setBusy] = useState(false);
-  const [validation, setValidation] = useState<{
-    exportable?: number;
-    total_items?: number;
-    issues?: Array<{ rule: string; detail: string; severity: string }>;
-  } | null>(null);
-  const [reviewMode, setReviewMode] = useState(false);
   const [sessionsSearch, setSessionsSearch] = useState("");
+  // Expanded "View" row: holds the loaded file content for the read-only editor.
+  const [viewingSource, setViewingSource] = useState<{ id: string; content: string } | null>(null);
 
   const refresh = useCallback(async () => {
     const list = (await (await fetch("/api/datasets")).json()) as Array<{
@@ -108,10 +81,6 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
         await fetch(`/api/datasets/${active}/items`)
       ).json()) as DataItem[];
       setItems(rows);
-      const j = (await (
-        await fetch(`/api/datasets/${active}/conversions`)
-      ).json()) as Job[];
-      setJobs(j);
     }
   }, [active]);
 
@@ -125,16 +94,6 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
     if (wanted) setActive(wanted);
      
   }, [searchParams]);
-
-  // Validation report refreshes with the dataset switch.
-  useEffect(() => {
-    if (!active) return;
-    setValidation(null);
-    fetch(`/api/datasets/${active}/validation`)
-      .then((r) => r.json() as Promise<NonNullable<typeof validation>>)
-      .then(setValidation)
-      .catch(() => {});
-  }, [active, items]);
 
   // Sources + providers for the pipeline panels (loaded once per render of
   // the datasets list; the endpoints are cheap lists).
@@ -205,47 +164,6 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
     }
   };
 
-  const runConversion = async () => {
-    try {
-      const res = await fetch(`/api/datasets/${active}/conversions`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dev_ratio: Number(devRatio) || 0.2 }),
-      });
-      if (!res.ok) throw new Error(`conversion failed (${res.status})`);
-      await refresh();
-      const job = (await res.json()) as Job;
-      setNotice(
-        `Conversion complete: ${JSON.stringify(job.stats)} · sha256 ${
-          job.artifacts[0]?.sha256?.slice(0, 12) ?? "—"
-        }…`,
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const showHistory = async (item: DataItem) => {
-    setHistoryFor(item);
-    try {
-      const rows = (await (
-        await fetch(`/api/items/${item.id}/history`)
-      ).json()) as HistoryEntry[];
-      setHistory(rows);
-    } catch {
-      setHistory([]);
-    }
-  };
-
-  const toggleRow = (id: string) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
   const uploadSource = async () => {
     if (!sourceContent.trim()) return;
     setBusy(true);
@@ -260,11 +178,27 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
       setSources((prev) => [doc as never, ...prev]);
       setSourceName("");
       setSourceContent("");
-      setNotice("Quelle gespeichert — jetzt chunking konfigurieren.");
+      setNotice("Source saved — now configure the chunking.");
     } catch (err) {
-      setError(`Upload fehlgeschlagen: ${err instanceof Error ? err.message : String(err)}`);
+      setError(`Upload failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBusy(false);
+    }
+  };
+
+  // Toggle the inline preview: loads the full source doc on first open.
+  const viewSource = async (docId: string) => {
+    if (viewingSource?.id === docId) {
+      setViewingSource(null);
+      return;
+    }
+    try {
+      const res = await fetch(`/api/sources/${encodeURIComponent(docId)}`);
+      if (!res.ok) throw new Error(`load failed (${res.status})`);
+      const doc = (await res.json()) as SourceDoc & { content: string };
+      setViewingSource({ id: docId, content: doc.content });
+    } catch (err) {
+      setError(`View failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -285,11 +219,11 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
       if (!res.ok) throw new Error(`chunking failed (${res.status})`);
       const data = (await res.json()) as { created_items: number; dataset_id: string };
       setNotice(
-        `${data.created_items} Items aus der Quelle erstellt (${chunkStrategy}). Partition: ${data.dataset_id.slice(0, 8)}…`,
+        `${data.created_items} items created from the source (${chunkStrategy}). Partition: ${data.dataset_id.slice(0, 8)}…`,
       );
       await refresh();
     } catch (err) {
-      setError(`Chunking fehlgeschlagen: ${err instanceof Error ? err.message : String(err)}`);
+      setError(`Chunking failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBusy(false);
     }
@@ -316,68 +250,38 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
       if (!res.ok) throw new Error(`annotation failed (${res.status})`);
       const data = (await res.json()) as { annotated: number; failed: number; errors: string[] };
       setNotice(
-        `KI-Annotation: ${data.annotated} annotiert, ${data.failed} übersprungen.`,
+        `AI annotation: ${data.annotated} annotated, ${data.failed} skipped.`,
       );
       await refresh();
     } catch (err) {
-      setError(`Annotation fehlgeschlagen: ${err instanceof Error ? err.message : String(err)}`);
+      setError(`Annotation failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBusy(false);
     }
   };
 
-  const updateItem = async (
-    itemId: string,
-    patch: { status?: string; label?: string },
-  ) => {
-    const item = items.find((i) => i.id === itemId);
-    if (!item) return;
-    const res = await fetch(`/api/datasets/${active}/items`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        text: item.text ?? "",
-        label: patch.label ?? item.label,
-        status: patch.status ?? item.status,
-        id: itemId,
-      }),
-    });
-    if (!res.ok) throw new Error(`update failed (${res.status})`);
-  };
-
-  const labelCounts = items.reduce<Record<string, number>>((acc, item) => {
-    acc[item.label] = (acc[item.label] ?? 0) + 1;
-    return acc;
-  }, {});
-
   // Sessions mode: dataset overview (cards), linking into the run view.
   if (mode === "sessions") {
     return (
-      <div>
+      <div className="page-stack">
         <div className="page-header">
           <h1>Training Data Sessions</h1>
           <p>
-            Kuratierte Datensatz-Pakete — jede Session fasst die Items eines
-            Trainings-Korpus zusammen. Öffne eine Session, um Items zu kuratieren
-            oder Konvertierungen zu starten.
+            Curated dataset packages — every session bundles the items of one
+            training corpus. Open a session to curate items or start
+            conversions.
           </p>
         </div>
-        <div className="field-row" style={{ flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+        <div className="field-row" style={{ flexWrap: "wrap", gap: 8 }}>
           <input
             className="text-input"
-            placeholder="Sessions/Gruppen filtern…"
+            placeholder="Filter sessions/groups…"
             value={sessionsSearch}
             onChange={(e) => setSessionsSearch(e.target.value)}
             style={{ width: 220 }}
           />
         </div>
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))",
-            gap: 12,
-          }}
-        >
+        <div className="card-grid">
           {datasets
             .filter((d) =>
               sessionsSearch.trim()
@@ -386,21 +290,21 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
             )
             .map((d) => (
             <div key={d.id} className="card">
-              <h3 style={{ marginTop: 0, marginBottom: 4 }}>{d.name}</h3>
+              <h3 className="card-title">{d.name}</h3>
               <div className="stat-label">
                 {d.tags?.some((t) => t.startsWith("session:"))
-                  ? `Gruppe: ${d.tags.find((t) => t.startsWith("session:"))?.slice(8)}`
+                  ? `Group: ${d.tags.find((t) => t.startsWith("session:"))?.slice(8)}`
                   : null}
               </div>
               <div className="stat-label">
                 {sessionCounts[d.id]
-                  ? `${sessionCounts[d.id].total} Items · ${sessionCounts[d.id].curated} kuratiert`
-                  : "lädt…"}
+                  ? `${sessionCounts[d.id].total} items · ${sessionCounts[d.id].curated} curated`
+                  : "loading…"}
               </div>
               <div className="field-row" style={{ gap: 6, marginTop: 8, flexWrap: "wrap" }}>
                 <input
                   className="input"
-                  placeholder="Gruppe setzen (session:…)"
+                  placeholder="Set group (session:…)"
                   defaultValue={d.tags?.find((t) => t.startsWith("session:"))?.slice(8) ?? ""}
                   onKeyDown={(event) => {
                     if (event.key === "Enter") {
@@ -410,7 +314,7 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
                         .then(() => refresh());
                     }
                   }}
-                  title="Enter drücken zum Speichern"
+                  title="Press Enter to save"
                   style={{ width: 150 }}
                 />
                 <Link
@@ -418,7 +322,7 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
                   style={{ display: "inline-block" }}
                   to={`/training-data/runs?dataset=${d.id}`}
                 >
-                  Session öffnen
+                  Open session
                 </Link>
               </div>
             </div>
@@ -426,8 +330,8 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
         </div>
         {datasets.length === 0 && (
           <div className="empty-state">
-            Noch keine Sessions. Lege eine über einen Quellen-Import an — siehe
-            Training Data Runs → Quelle speichern.
+            No sessions yet. Create one via a source import — see Training
+            Data Runs → Save source.
           </div>
         )}
       </div>
@@ -436,100 +340,37 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
 
   // Run-mode empty state check first (needed for the page header).
 
-  // Validation-badged review toolbar: Review start, issue summary, DocBin
-  // export (requires a running render worker).
-  function reviewsBelow() {
-    if (!validation) return null;
-    const blocking = (validation.issues ?? []).filter((i) => i.severity === "critical");
-    return (
-      <div className="card" style={{ margin: "12px 0" }}>
-        <div className="field-row" style={{ flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-          <b>
-            Review-Fortschritt <HelpBubble helpId="train-data.review" />
-          </b>
-          <span>
-            {validation.exportable ?? 0}/{validation.total_items ?? 0} exportfähig
-          </span>
-          <button
-            className="button button-primary"
-            onClick={() => setReviewMode((v) => !v)}
-            disabled={items.length === 0}
-          >
-            {reviewMode ? "Review beenden" : "Review starten"}
-          </button>
-          <a
-            className="button"
-            href={`/api/datasets/${active}/export/docbin`}
-            download
-            title=".spacy-DocBin (benötigt laufenden Render-Worker)"
-          >
-            Export .spacy <HelpBubble helpId="train-data.export" />
-          </a>
-        </div>
-        <div className="stat-label" style={{ marginTop: 6 }}>
-          {blocking.length === 0
-            ? "Keine kritischen Schema-Fehler."
-            : `${blocking.length} kritische Fehler: ${blocking
-                .slice(0, 3)
-                .map((i) => i.detail)
-                .join(" · ")}`}
-        </div>
-        {(validation.issues ?? []).length > 0 && (
-          <ul style={{ margin: "6px 0 0", paddingLeft: 20 }}>
-            {(validation.issues ?? []).slice(0, 5).map((issue, idx) => (
-              <li key={idx} className={`stat-label ${issue.severity === "critical" ? "" : "muted"}`}>
-                {issue.severity === "critical" ? "[blockiert]" : "[Warnung]"} {issue.rule}: {issue.detail}
-              </li>
-            ))}
-          </ul>
-        )}
-        {reviewMode && (
-          <ReviewDeck
-            items={items as never}
-            onClose={() => setReviewMode(false)}
-            onDecide={async (itemId, action) => {
-              await updateItem(itemId, { status: action });
-            }}
-            onEditLabel={async (itemId, label) => {
-              await updateItem(itemId, { label });
-            }}
-          />
-        )}
-      </div>
-    );
-  }
-
   return (
-    <div>
+    <div className="page-stack">
       <div className="page-header">
         <h1>Training Data</h1>
         <p>Curation workbench: review states, splits, audit trail, conversion pipeline.</p>
       </div>
 
-      {error && <div className="empty-state">{error}</div>}
-      {notice && <div className="stat-label">{notice}</div>}
+      {error && <div className="form-error">{error}</div>}
+      {notice && <div className="form-notice">{notice}</div>}
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <h3 style={{ marginTop: 0 }}>
-          Quellen & Pipeline-Start <HelpBubble helpId="train-data.sources" />
+      <div className="card">
+        <h3 className="card-title">
+          Sources & pipeline start <HelpBubble helpId="train-data.sources" />
         </h3>
         <div className="field-row" style={{ flexWrap: "wrap", gap: 8 }}>
           <input
             className="input"
-            placeholder="Quellname, z.B. mein-dokument.txt"
+            placeholder="Source name, e.g. my-document.txt"
             value={sourceName}
             onChange={(e) => setSourceName(e.target.value)}
             style={{ width: 220 }}
           />
           <textarea
             className="input"
-            placeholder="Dokument hier einfügen — oder Datei unten laden (Text, Markdown, JSON)"
+            placeholder="Paste a document here — or load a file below (text, markdown, JSON)"
             value={sourceContent}
             onChange={(e) => setSourceContent(e.target.value)}
             style={{ width: "100%", minHeight: 80 }}
           />
           <label className="button">
-            Datei laden
+            Load file
             <input
               type="file"
               accept=".txt,.md,.json,.jsonl,text/*"
@@ -548,7 +389,7 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
             disabled={busy || !sourceContent.trim()}
             onClick={() => void uploadSource()}
           >
-            Quelle speichern
+            Save source
           </button>
         </div>
 
@@ -557,37 +398,36 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
             <thead>
               <tr>
                 <th>Name</th>
-                <th>Größe</th>
+                <th>Size</th>
                 <th>sha256</th>
                 <th>
                   Chunking <HelpBubble helpId="train-data.chunking" />
                 </th>
                 <th />
+                <th />
               </tr>
             </thead>
             <tbody>
               {sources.map((doc) => (
-                <tr key={doc.id}>
+                <Fragment key={doc.id}>
+                <tr>
                   <td>{doc.name}</td>
-                  <td>{(doc.size / 1024).toFixed(1)} KB</td>
-                  <td
-                    title={doc.sha256}
-                    style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}
-                  >
+                  <td className="num">{(doc.size / 1024).toFixed(1)} KB</td>
+                  <td className="cell-mono" title={doc.sha256}>
                     {doc.sha256.slice(0, 12)}…
                   </td>
                   <td>
-                    <div className="field-row" style={{ gap: 6 }}>
+                    <div className="config-panel cell-controls">
                       <select
                         className="select"
                         value={chunkStrategy}
                         onChange={(e) => setChunkStrategy(e.target.value)}
-                        aria-label="Chunking-Strategie"
-                        title="Chunking-Strategie"
+                        aria-label="Chunking strategy"
+                        title="Chunking strategy"
                       >
-                        <option value="paragraph">Absatz</option>
-                        <option value="sentence">Satz</option>
-                        <option value="window">Fenster</option>
+                        <option value="paragraph">Paragraph</option>
+                        <option value="sentence">Sentence</option>
+                        <option value="window">Window</option>
                       </select>
                       <input
                         className="input"
@@ -595,7 +435,7 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
                         min={40}
                         value={chunkMaxChars}
                         onChange={(e) => setChunkMaxChars(e.target.value)}
-                        title="max. Zeichen pro Chunk"
+                        title="Max characters per chunk"
                         style={{ width: 70 }}
                       />
                       <input
@@ -604,7 +444,7 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
                         min={0}
                         value={chunkOverlap}
                         onChange={(e) => setChunkOverlap(e.target.value)}
-                        title="Überlappung (nur Fenster)"
+                        title="Overlap (window only)"
                         style={{ width: 60 }}
                       />
                       <input
@@ -619,8 +459,27 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
                         disabled={busy}
                         onClick={() => void chunkSource(doc.id)}
                       >
-                        Chunking starten
+                        Start chunking
                       </button>
+                    </div>
+                  </td>
+                  <td>
+                    <div className="config-panel cell-controls" style={{ gap: 6 }}>
+                      <button
+                        className="button button-ghost"
+                        onClick={() => void viewSource(doc.id)}
+                        title="Show file content in the editor below"
+                      >
+                        {viewingSource?.id === doc.id ? "Close view" : "View"}
+                      </button>
+                      <a
+                        className="button button-ghost"
+                        href={`/api/sources/${encodeURIComponent(doc.id)}/content?download=1`}
+                        download
+                        title="Download the source file"
+                      >
+                        Download
+                      </a>
                     </div>
                   </td>
                   <td>
@@ -633,10 +492,36 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
                         setSources((prev) => prev.filter((s) => s.id !== doc.id));
                       }}
                     >
-                      Löschen
+                      Delete
                     </button>
                   </td>
                 </tr>
+                {viewingSource?.id === doc.id && (
+                  <tr>
+                    <td colSpan={6} style={{ background: "var(--color-bg, #f6f7f9)" }}>
+                      <div style={{ padding: "4px 8px 8px" }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            marginBottom: 6,
+                          }}
+                        >
+                          <strong className="cell-mono">{doc.name}</strong>
+                          <span className="cell-mono">{(doc.size / 1024).toFixed(1)} KB</span>
+                        </div>
+                        <CodeEditor
+                          value={viewingSource.content}
+                          onChange={() => {}}
+                          readOnly
+                          rows={16}
+                        />
+                      </div>
+                    </td>
+                  </tr>
+                )}
+                </Fragment>
               ))}
             </tbody>
           </table>
@@ -653,47 +538,25 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
         </div>
       ) : (
         <>
-          <div className="field-row">
-            <select
-              className="select"
-              value={active}
-              onChange={(e) => {
-                setActive(e.target.value);
-                setSelected(new Set());
-              }}
-              aria-label="Dataset"
-            >
-              {datasets.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.name}
-                </option>
-              ))}
-            </select>
-            <span className="stat-label">
-              {Object.entries(labelCounts)
-                .map(([label, n]) => `${label}: ${n}`)
-                .join(" · ") || "no labels yet"}
-            </span>
-          </div>
 
-          {reviewsBelow()}
-
+        
           {selected.size > 0 && (
-            <div className="card" style={{ margin: "12px 0" }}>              <h3 style={{ marginTop: 0 }}>
-                Auswahl: {selected.size} Items <HelpBubble helpId="train-data.annotation" />
+            <div className="card">
+              <h3 className="card-title">
+                Selection: {selected.size} items <HelpBubble helpId="train-data.annotation" />
               </h3>
               <div className="field-row" style={{ flexWrap: "wrap", gap: 8 }}>
                 <select
                   className="select"
                   value={providerId}
                   onChange={(e) => setProviderId(e.target.value)}
-                  aria-label="Annotation-Provider"
-                  title="Annotation-Provider"
+                  aria-label="Annotation provider"
+                  title="Annotation provider"
                 >
                   <option value="">
                     {providers.find((p) => p.kind === "openai_compatible")
-                      ? " — Provider wählen — "
-                      : " — erst in Settings einen OpenAI-kompatiblen Provider anlegen — "}
+                      ? " — choose a provider — "
+                      : " — first create an OpenAI-compatible provider in Settings — "}
                   </option>
                   {providers
                     .filter((p) => p.kind === "openai_compatible")
@@ -705,14 +568,14 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
                 </select>
                 <input
                   className="input"
-                  placeholder="erlaubte Labels (Komma-getrennt, leer = aus Datensatz)"
+                  placeholder="Allowed labels (comma-separated, empty = from dataset)"
                   value={annotationLabels}
                   onChange={(e) => setAnnotationLabels(e.target.value)}
                   style={{ width: 280 }}
                 />
                 <input
                   className="input"
-                  placeholder="Instruktion für das Modell (optional)"
+                  placeholder="Instruction for the model (optional)"
                   value={annotationInstruction}
                   onChange={(e) => setAnnotationInstruction(e.target.value)}
                   style={{ width: 280 }}
@@ -722,186 +585,36 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
                   disabled={busy || !providerId}
                   onClick={() => void annotateSelection()}
                 >
-                  KI-Annotation starten
+                  Start AI annotation
                 </button>
               </div>
-              {STATUSES.map((st) => (
-                <button
-                  key={st}
-                  className="button"
-                  onClick={() => void bulkApply({ status: st })}
-                >
-                  → {st}
-                </button>
-              ))}
-              {SPLITS.map((sp) => (
-                <button
-                  key={sp}
-                  className="button"
-                  onClick={() => void bulkApply({ split: sp })}
-                >
-                  → {sp}
-                </button>
-              ))}
+              <div className="card-section-title">Set status</div>
+              <div className="stat-chips">
+                {STATUSES.map((st) => (
+                  <button
+                    key={st}
+                    className="button button-ghost"
+                    onClick={() => void bulkApply({ status: st })}
+                  >
+                    {st}
+                  </button>
+                ))}
+              </div>
+              <div className="card-section-title">Set split</div>
+              <div className="stat-chips">
+                {SPLITS.map((sp) => (
+                  <button
+                    key={sp}
+                    className="button button-ghost"
+                    onClick={() => void bulkApply({ split: sp })}
+                  >
+                    {sp}
+                  </button>
+                ))}
+              </div>
             </div>
           )}
 
-          <table className="table">
-            <thead>
-              <tr>
-                <th />
-                <th>Text / Triple</th>
-                <th>Label</th>
-                <th>Kind</th>
-                <th>Status</th>
-                <th>Split</th>
-                <th>Source</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {items.map((item) => (
-                <tr key={item.id}>
-                  <td>
-                    <input
-                      type="checkbox"
-                      checked={selected.has(item.id)}
-                      onChange={() => toggleRow(item.id)}
-                      aria-label={`select item ${item.id}`}
-                    />
-                  </td>
-                  <td style={{ maxWidth: 320, overflow: "hidden", textOverflow: "ellipsis" }}>
-                    {item.text ??
-                      `${item.subject ?? "?"} — ${item.predicate ?? "?"} → ${item.object ?? "?"}`}
-                  </td>
-                  <td>{item.label}</td>
-                  <td>{item.kind}</td>
-                  <td>
-                    <span className="badge badge-neutral">{item.status}</span>
-                  </td>
-                  <td>{item.split}</td>
-                  <td style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>{item.source}</td>
-                  <td>
-                    <Link
-                      className="button button-ghost"
-                      to={`/visualize?text=${encodeURIComponent(
-                        item.text ?? `${item.subject ?? ""} ${item.predicate ?? ""} ${item.object ?? ""}`,
-                      )}`}
-                    >
-                      Visualize
-                    </Link>
-                    <button className="button" onClick={() => void showHistory(item)}>
-                      History
-                    </button>
-                  </td>
-                </tr>
-              ))}
-              {items.length === 0 && (
-                <tr>
-                  <td colSpan={8}>No items in this dataset yet.</td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-
-          <div className="card" style={{ marginTop: 12 }}>
-            <h3 style={{ marginTop: 0 }}>
-              Konvertierung & Export <HelpBubble helpId="train-data.export" />
-            </h3>
-            <p className="stat-label">
-              Stratified train/dev split (seeded, per label), dataset hash, spaCy-fähiger
-              JSONL-Export — nur curated + approved fließen in den Export.
-            </p>
-            <div className="field-row">
-              <label>
-                dev ratio
-                <input
-                  type="number"
-                  step="0.05"
-                  min="0"
-                  max="0.5"
-                  value={devRatio}
-                  onChange={(e) => setDevRatio(e.target.value)}
-                  style={{ width: 80, marginLeft: 8 }}
-                />
-              </label>
-              <button className="button button-primary" onClick={() => void runConversion()}>
-                Run conversion
-              </button>
-              <a
-                className="button"
-                href={`/api/datasets/${active}/export?status=approved`}
-                download
-                title="JSONL-Export (nur approved Items)"
-              >
-                Export JSONL
-              </a>
-            </div>
-            {jobs.length > 0 && (
-              <table className="table" style={{ marginTop: 8 }}>
-                <thead>
-                  <tr>
-                    <th>Run at</th>
-                    <th>Status</th>
-                    <th>train</th>
-                    <th>dev</th>
-                    <th>sha256</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {jobs.slice(0, 5).map((job) => (
-                    <tr key={job.id}>
-                      <td>{new Date(job.created_at).toLocaleString()}</td>
-                      <td>{job.status}</td>
-                      <td>{job.stats.train ?? "—"}</td>
-                      <td>{job.stats.dev ?? "—"}</td>
-                      <td style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
-                        {job.artifacts[0]?.sha256?.slice(0, 20) ?? "—"}…
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-
-          {historyFor && (
-            <div className="card" style={{ marginTop: 12 }}>
-              <h3 style={{ marginTop: 0 }}>
-                Audit trail — &ldquo;{historyFor.label}&rdquo; item
-              </h3>
-              <button className="button" onClick={() => setHistoryFor(null)}>
-                Close
-              </button>
-              <table className="table" style={{ marginTop: 8 }}>
-                <thead>
-                  <tr>
-                    <th>When</th>
-                    <th>Actor</th>
-                    <th>Field</th>
-                    <th>old → new</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {history.map((h) => (
-                    <tr key={h.id}>
-                      <td>{new Date(h.timestamp).toLocaleString()}</td>
-                      <td>{h.actor}</td>
-                      <td>{h.field}</td>
-                      <td style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
-                        {JSON.stringify(h.old_value)} → {JSON.stringify(h.new_value)}
-                      </td>
-                    </tr>
-                  ))}
-                  {history.length === 0 && (
-                    <tr>
-                      <td colSpan={4}>No history entries.</td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          )}
         </>
       )}
     </div>

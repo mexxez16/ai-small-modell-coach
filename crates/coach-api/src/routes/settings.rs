@@ -23,6 +23,9 @@ pub struct UpsertProvider {
     pub api_key: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// Optional context window in tokens; defaults to 8192 when absent.
+    #[serde(default)]
+    pub num_ctx: Option<u32>,
 }
 
 pub async fn list_providers(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -54,9 +57,18 @@ pub async fn upsert_provider(
             existing.base_url = body.base_url.filter(|u| !u.is_empty());
             existing.model = body.model.filter(|m| !m.is_empty());
             existing.api_key = body.api_key.filter(|k| !k.is_empty() && !k.ends_with('…'));
+            if let Some(n) = body.num_ctx {
+                existing.num_ctx = n;
+            }
             existing
         }
-        _ => new_provider(body.name, kind, body.base_url, body.api_key, body.model),
+        _ => {
+            let mut p = new_provider(body.name, kind, body.base_url, body.api_key, body.model);
+            if let Some(n) = body.num_ctx {
+                p.num_ctx = n;
+            }
+            p
+        }
     };
     if provider.kind == ProviderKind::OpenAiCompatible && provider.base_url.is_none() {
         provider.base_url = Some("https://api.mistral.ai/v1".into());

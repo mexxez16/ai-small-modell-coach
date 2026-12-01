@@ -1,0 +1,7 @@
+
+/* Compact action buttons inside table rows. */
+.table td .button,
+.table td a.button {
+  padding: 4px 10px;
+  font-size: var(--text-xs, 13px);
+}

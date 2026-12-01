@@ -2,10 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 
 import { api, Run } from "../api/client";
+import { SERIES_COLORS, shortDate, statusBadge } from "../format";
 
 type Series = { name: string; points: Array<{ x: number; y: number }> };
-
-const SERIES_COLORS = ["#4a7cff", "#e0564b", "#2fa36b", "#d1952a", "#8a5bd6", "#2aa9b7"];
 
 /** Multi-series line chart with drag-zoom and optional log scale. */
 function SeriesChart({
@@ -66,12 +65,8 @@ function SeriesChart({
     <svg
       ref={svgRef}
       viewBox={`0 0 ${w} ${h}`}
+      className="series-chart"
       style={{
-        width: "100%",
-        maxWidth: 900,
-        border: "1px solid var(--color-border)",
-        borderRadius: 8,
-        touchAction: "none",
         cursor: drag ? "col-resize" : "crosshair",
       }}
       role="img"
@@ -213,20 +208,26 @@ export default function RunDetail() {
   const visible = seriesList.filter((s) => !hidden.has(s.name));
 
   return (
-    <div>
+    <div className="page-stack">
       <div className="page-header">
         <h1>{run ? run.name : "Run"}</h1>
-        <p>
-          {run
-            ? `${run.status} · created ${new Date(run.created_at).toLocaleString()}`
-            : `run ${runId}`}
+        <p style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          {run ? (
+            <>
+              <span className={statusBadge(run.status)}>{run.status}</span>
+              <span>created {shortDate(run.created_at)}</span>
+            </>
+          ) : (
+            `run ${runId}`
+          )}
         </p>
       </div>
 
-      {error && <div className="empty-state">{error}</div>}
+      {error && <div className="form-error">{error}</div>}
 
       {seriesList.length > 0 && (
-        <div className="card" style={{ marginBottom: 12 }}>
+        <div className="card">
+          <h3 className="card-title">Metrics</h3>
           <div className="field-row">
             <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
               <input
@@ -236,17 +237,17 @@ export default function RunDetail() {
               />
               Log scale
             </label>
-            <button className="button" onClick={() => setShowTable(!showTable)}>
+            <button className="button button-ghost" onClick={() => setShowTable(!showTable)}>
               {showTable ? "Show chart" : "Data table"}
             </button>
           </div>
           {showTable ? (
-            <table className="table" style={{ marginTop: 12 }}>
+            <table className="table">
               <thead>
                 <tr>
-                  <th>series</th>
-                  <th>step</th>
-                  <th>value</th>
+                  <th>Series</th>
+                  <th>Step</th>
+                  <th>Value</th>
                 </tr>
               </thead>
               <tbody>
@@ -254,8 +255,8 @@ export default function RunDetail() {
                   s.points.map((p, i) => (
                     <tr key={`${s.name}:${i}`}>
                       <td>{s.name}</td>
-                      <td>{p.x}</td>
-                      <td>{p.y.toPrecision(6)}</td>
+                      <td className="num">{p.x}</td>
+                      <td className="num">{p.y.toPrecision(6)}</td>
                     </tr>
                   )),
                 )}
@@ -275,8 +276,8 @@ export default function RunDetail() {
       )}
 
       {seriesList.length > 1 && (
-        <div className="card" style={{ marginBottom: 12 }}>
-          <h3>Series visibility</h3>
+        <div className="card">
+          <h3 className="card-title">Series visibility</h3>
           {seriesList.map((series) => (
             <label key={series.name} style={{ display: "flex", gap: 8 }}>
               <input
@@ -302,8 +303,8 @@ export default function RunDetail() {
 
       {run && Object.keys((run.hparams ?? {}) as object).length > 0 && (
         <div className="card">
-          <h3>Hyperparameters</h3>
-          <pre className="stat-label" style={{ whiteSpace: "pre-wrap" }}>
+          <h3 className="card-title">Hyperparameters</h3>
+          <pre className="code-block">
             {Object.keys(run.hparams as object).length > 0
               ? JSON.stringify(run.hparams, null, 2)
               : ""}

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { api, Run, Scope } from "../api/client";
+import { shortDate, statusBadge } from "../format";
 
 type QueryResult = {
   parsed: string;
@@ -106,37 +107,41 @@ export default function Runs() {
   const sessionName = (id?: string | null) =>
     id ? (sessions.find((s) => s.id === id)?.name ?? "—") : "—";
 
-  const sortHeader = (key: SortKey, label: string) => (
-    <th
-      style={{ cursor: "pointer", userSelect: "none" }}
-      onClick={() => {
-        if (sortKey === key) setSortAsc((v) => !v);
-        else {
-          setSortKey(key);
-          setSortAsc(true);
-        }
-      }}
-    >
-      {label}
-      {sortKey === key ? (sortAsc ? " ▲" : " ▼") : ""}
-    </th>
-  );
+  const sortHeader = (key: SortKey, label: string) => {
+    const sorted = sortKey === key;
+    return (
+      <th
+        className={`th-sort${sorted ? " is-sorted" : ""}`}
+        aria-sort={sorted ? (sortAsc ? "ascending" : "descending") : undefined}
+        onClick={() => {
+          if (sorted) setSortAsc((v) => !v);
+          else {
+            setSortKey(key);
+            setSortAsc(true);
+          }
+        }}
+      >
+        {label}
+        {sorted ? (sortAsc ? " ▲" : " ▼") : ""}
+      </th>
+    );
+  };
 
   return (
     <div>
       <div className="page-header">
         <h1>Runs</h1>
         <p>
-          Alle Finetuning-Läufe — ein Run trainiert ein SpaCy-Modell mit einem Datensatz.
-          Filter über Session/Modell/Datensatz; die Query-Box bleibt als erweiterte
-          Suche verfügbar.
+          All fine-tuning runs — a run trains a spaCy model on a dataset.
+          Filter by session/model/dataset; the query box stays available as
+          the advanced search.
         </p>
       </div>
 
       <div className="field-row" style={{ flexWrap: "wrap", gap: 8 }}>
         <input
           className="text-input"
-          placeholder="Name suchen…"
+          placeholder="Search by name…"
           value={search}
           onChange={(event) => setSearch(event.target.value)}
           style={{ width: 200 }}
@@ -145,9 +150,9 @@ export default function Runs() {
           className="select"
           value={statusFilter}
           onChange={(e) => setStatusFilter(e.target.value)}
-          aria-label="Status-Filter"
+          aria-label="Status filter"
         >
-          <option value="">Status: alle</option>
+          <option value="">Status: all</option>
           <option value="running">running</option>
           <option value="completed">completed</option>
           <option value="failed">failed</option>
@@ -156,10 +161,10 @@ export default function Runs() {
           className="select"
           value={sessionFilter}
           onChange={(e) => setSessionFilter(e.target.value)}
-          aria-label="Session-Filter"
+          aria-label="Session filter"
         >
-          <option value="">Session: alle</option>
-          <option value="__none">keine Session</option>
+          <option value="">Session: all</option>
+          <option value="__none">no session</option>
           {sessions.map((s) => (
             <option key={s.id} value={s.id}>
               {s.name}
@@ -170,10 +175,10 @@ export default function Runs() {
           className="select"
           value={modelFilter}
           onChange={(e) => setModelFilter(e.target.value)}
-          aria-label="Modell-Filter"
+          aria-label="Model filter"
         >
-          <option value="">Modell: alle</option>
-          <option value="__none">kein Modell</option>
+          <option value="">Model: all</option>
+          <option value="__none">no model</option>
           {models.map((m) => (
             <option key={m.id} value={m.name}>
               {m.name}
@@ -182,26 +187,28 @@ export default function Runs() {
         </select>
         {result && (
           <button className="button button-ghost" onClick={() => setResult(null)}>
-            Query-Filter zurücksetzen
+            Clear query filter
           </button>
         )}
       </div>
 
-      <div className="field-row" style={{ flexWrap: "wrap", gap: 8 }}>
+      <div className="config-panel" style={{ marginBottom: "var(--space-4)" }}>
+        <div className="card-section-title" style={{ margin: "0 0 6px" }}>Advanced query</div>
+        <div className="field-row" style={{ flexWrap: "wrap", gap: 8, marginBottom: 0 }}>
         <input
           className="text-input"
           style={{ minWidth: 320, fontFamily: "var(--font-mono)" }}
-          placeholder='erweitert: run.name == "x" and metrics.cats_score > 0.9'
+          placeholder='advanced: run.name == "x" and metrics.cats_score > 0.9'
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => event.key === "Enter" && void runQuery()}
         />
         <button className="button" onClick={() => void runQuery()}>
-          Query anwenden
+          Apply query
         </button>
         <input
           className="text-input"
-          placeholder="Scope-Name"
+          placeholder="Scope name"
           value={scopeName}
           onChange={(event) => setScopeName(event.target.value)}
           aria-label="Scope name"
@@ -212,7 +219,7 @@ export default function Runs() {
           onClick={() => void saveScope()}
           disabled={!query.trim() || !scopeName.trim()}
         >
-          Scope speichern
+          Save scope
         </button>
         {scopes.map((scope) => (
           <span key={scope.id} style={{ display: "flex", gap: 4, alignItems: "center" }}>
@@ -225,23 +232,24 @@ export default function Runs() {
             </button>
             <button
               className="button button-ghost"
-              aria-label={`delete scope ${scope.name}`}
+              aria-label={`Delete scope ${scope.name}`}
               onClick={() => void api.deleteScope(scope.id).then(loadScopes)}
             >
-              x
+              ×
             </button>
           </span>
         ))}
+        </div>
       </div>
 
       {result && (
         <div className="card">
-          <p className="stat-label">Query gefiltert</p>
+          <p className="stat-label">Query filter applied</p>
           <p style={{ fontFamily: "var(--font-mono)" }}>{result.parsed || "(match all)"}</p>
-          <p className="stat-label">Treffer: {result.matched_runs.length}</p>
+          <p className="stat-label">Matches: {result.matched_runs.length}</p>
         </div>
       )}
-      {error && <div className="empty-state">{error}</div>}
+      {error && <div className="form-error">{error}</div>}
 
       <div className="card">
         <table className="table">
@@ -249,40 +257,34 @@ export default function Runs() {
             <tr>
               {sortHeader("name", "Run")}
               {sortHeader("status", "Status")}
-              {sortHeader("model", "Modell")}
+              {sortHeader("model", "Model")}
               <th>Session</th>
               <th>Dataset</th>
-              {sortHeader("created_at", "Erstellt")}
+              {sortHeader("created_at", "Created")}
             </tr>
           </thead>
           <tbody>
             {visible.map((run) => (
               <tr
                 key={run.id}
+                className="is-row-link"
                 onClick={() => navigate(`/runs/${run.id}`)}
-                style={{ cursor: "pointer" }}
               >
                 <td>{run.name}</td>
                 <td>
-                  <span
-                    className={`badge badge-${run.status === "completed" ? "success" : run.status === "failed" ? "danger" : "neutral"}`}
-                  >
-                    {run.status}
-                  </span>
+                  <span className={statusBadge(run.status)}>{run.status}</span>
                 </td>
-                <td style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
-                  {run.model ?? "—"}
-                </td>
+                <td className="cell-mono">{run.model ?? "—"}</td>
                 <td>{sessionName(run.session_id)}</td>
-                <td style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
+                <td className="cell-mono">
                   {run.dataset_id ? `${run.dataset_id.slice(0, 8)}…` : "—"}
                 </td>
-                <td>{new Date(run.created_at).toLocaleString()}</td>
+                <td>{shortDate(run.created_at)}</td>
               </tr>
             ))}
             {visible.length === 0 && (
               <tr>
-                <td colSpan={6}>Keine Runs — Filter ändern oder ersten Run erstellen.</td>
+                <td colSpan={6}>No runs — change the filters or create the first run.</td>
               </tr>
             )}
           </tbody>

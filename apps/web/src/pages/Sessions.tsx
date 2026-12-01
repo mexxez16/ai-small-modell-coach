@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { api, Run, Session } from "../api/client";
+import { shortDate, statusBadge } from "../format";
 
 /** Latest value per metric series for one run (fetched for comparison). */
 async function runMetricSummary(
@@ -105,7 +106,7 @@ export default function Sessions() {
       await api.createRun(runName, sessionId, undefined, newRunModel.trim() || undefined, newRunDataset || undefined);
       setNewRunName("");
       await refresh();
-      setNotice(`Run "${runName}" in der Session erstellt (Status: running).`);
+      setNotice(`Run "${runName}" created in session (status: running).`);
     } catch (err) {
       setError(`Run creation failed: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -149,7 +150,7 @@ export default function Sessions() {
       <div className="field-row" style={{ marginBottom: 8 }}>
         <input
           className="text-input"
-          placeholder="Sessions filtern…"
+          placeholder="Filter sessions…"
           value={sessionsSearch}
           onChange={(event) => setSessionsSearch(event.target.value)}
           style={{ width: 200 }}
@@ -177,11 +178,11 @@ export default function Sessions() {
         </button>
       </div>
 
-      {error && <div className="empty-state">{error}</div>}
-      {notice && <div className="stat-label">{notice}</div>}
+      {error && <div className="form-error">{error}</div>}
+      {notice && <div className="form-notice">{notice}</div>}
 
       <div
-        className="card"
+        className={`card${dragOver === "unassigned" ? " drop-target" : ""}`}
         onDragOver={(e) => {
           e.preventDefault();
           setDragOver("unassigned");
@@ -191,27 +192,22 @@ export default function Sessions() {
           setDragOver(null);
           setDragging(null);
         }}
-        style={
-          dragOver === "unassigned"
-            ? { outline: "2px dashed var(--color-accent)" }
-            : undefined
-        }
       >
-        <h3 style={{ marginTop: 0 }}>Unassigned runs ({unassigned.length})</h3>
+        <h3 className="card-title">Unassigned runs ({unassigned.length})</h3>
         {unassigned.length === 0 ? (
           <p className="stat-label">All runs belong to a session.</p>
         ) : (
-          <ul>
+          <ul className="run-list">
             {unassigned.map((run) => (
               <li
                 key={run.id}
                 draggable
                 onDragStart={() => setDragging(run.id)}
                 onDragEnd={() => setDragging(null)}
-                style={{ cursor: "grab" }}
+                className={dragging === run.id ? "is-dragging" : undefined}
               >
                 <Link to={`/runs/${run.id}`}>{run.name}</Link>{" "}
-                <span className="badge badge-neutral">{run.status}</span>
+                <span className={statusBadge(run.status)}>{run.status}</span>
               </li>
             ))}
           </ul>
@@ -238,14 +234,8 @@ export default function Sessions() {
               .map((session) => (
               <tr
                 key={session.id}
+                className={`is-row-link${dragOver === session.id ? " drop-target" : ""}`}
                 onClick={() => setSelected(session.id)}
-                style={{
-                  cursor: "pointer",
-                  outline:
-                    dragOver === session.id
-                      ? "2px dashed var(--color-accent)"
-                      : undefined,
-                }}
                 onDragOver={(e) => {
                   e.preventDefault();
                   setDragOver(session.id);
@@ -260,10 +250,10 @@ export default function Sessions() {
               >
                 <td>{session.name}</td>
                 <td>
-                  <span className="badge badge-neutral">{session.status}</span>
+                  <span className={statusBadge(session.status)}>{session.status}</span>
                 </td>
-                <td>{runsOf(session.id).length}</td>
-                <td>{new Date(session.created_at).toLocaleString()}</td>
+                <td className="num">{runsOf(session.id).length}</td>
+                <td>{shortDate(session.created_at)}</td>
               </tr>
               ))}
             {sessions.length === 0 && !error && (
@@ -277,13 +267,13 @@ export default function Sessions() {
 
       {selectedSession && (
         <div className="card">
-          <h3 style={{ marginTop: 0 }}>
+          <h3 className="card-title">
             Runs in &ldquo;{selectedSession.name}&rdquo;
           </h3>
           <div className="field-row" style={{ flexWrap: "wrap", gap: 8 }}>
             <input
               className="text-input"
-              placeholder="Run-Name (leer = automatisch)"
+              placeholder="Run name (empty = auto)"
               value={newRunName}
               onChange={(event) => setNewRunName(event.target.value)}
               style={{ width: 200 }}
@@ -292,9 +282,9 @@ export default function Sessions() {
               className="select"
               value={newRunModel}
               onChange={(event) => setNewRunModel(event.target.value)}
-              aria-label="Modell"
+              aria-label="Model"
             >
-              <option value="">Modell wählen…</option>
+              <option value="">Choose a model…</option>
               {modelsList.map((m) => (
                 <option key={m.id} value={m.name}>
                   {m.name}
@@ -307,10 +297,10 @@ export default function Sessions() {
               onChange={(event) => setNewRunDataset(event.target.value)}
               aria-label="Dataset"
             >
-              <option value="">Dataset (Training Data) wählen…</option>
+              <option value="">Choose a dataset (training data)…</option>
               {datasetsList.map((d) => (
                 <option key={d.id} value={d.id}>
-                  {d.name}{d.source_ref?.startsWith("data-run:") ? " (aus Training-Data-Run)" : ""}
+                  {d.name}{d.source_ref?.startsWith("data-run:") ? " (from training-data run)" : ""}
                 </option>
               ))}
             </select>
@@ -318,11 +308,11 @@ export default function Sessions() {
               className="button button-primary"
               onClick={() => void createRunInSession(selectedSession.id)}
             >
-              Run in dieser Session erstellen
+              Create run in this session
             </button>
             <input
               className="text-input"
-              placeholder="Runs filtern…"
+              placeholder="Filter runs…"
               value={runsSearch}
               onChange={(event) => setRunsSearch(event.target.value)}
               style={{ width: 160 }}
@@ -330,9 +320,9 @@ export default function Sessions() {
             <button
               className="button button-ghost"
               onClick={() => setRunsSortDesc((v) => !v)}
-              title="Sortierung der Runs (nach run name)"
+              title="Run sort order (by run name)"
             >
-              Sortierung: {runsSortDesc ? "Z→A" : "A→Z"}
+              Sort order: {runsSortDesc ? "Z→A" : "A→Z"}
             </button>
           </div>
           {runsOf(selectedSession.id).length === 0 ? (
@@ -359,10 +349,10 @@ export default function Sessions() {
                         <Link to={`/runs/${run.id}`}>{run.name}</Link>
                       </td>
                       <td>
-                        <span className="badge badge-neutral">{run.status}</span>
+                        <span className={statusBadge(run.status)}>{run.status}</span>
                       </td>
                       {metricNames.map((m) => (
-                        <td key={m}>
+                        <td key={m} className="num">
                           {summary[m] ? Number(summary[m].latest.toFixed(4)) : "—"}
                         </td>
                       ))}

@@ -768,6 +768,8 @@ pub async fn put_data_item(
                     subject: None,
                     predicate: None,
                     object: None,
+                    spans: None,
+                    ..Default::default()
                 },
                 label,
                 kind,
@@ -901,26 +903,20 @@ fn stratified_key(item_id: &str, seed: u64) -> u64 {
     h
 }
 
-/// Run the dataset curation-readiness pipeline:
-/// assign a stratified train/dev split over approved items
-/// (`POST /api/datasets/{id}/conversions`, body: dev_ratio, seed).
-#[utoipa::path(post, path = "/api/datasets/{id}/conversions", responses((status = 200, body = ConversionJob)))]
-pub async fn create_conversion(
-    State(state): State<AppState>,
-    AxumPath(dataset_id): AxumPath<String>,
-    Json(body): Json<serde_json::Value>,
-) -> Result<Json<ConversionJob>, ApiError> {
+/// Shared body of create_conversion: stratified train/dev split over items
+/// per label (round-robin over a seeded permutation), dataset hash chain
+/// entry, and the recorded ConversionJob. The export-bundle endpoint
+/// (dataruns.rs) reuses this so the DB split state and conversion history
+/// stay single-sourced.
+pub(crate) fn run_stratified_conversion(
+    storage: &dyn coach_core::storage::Storage,
+    dataset_id: &str,
+    dev_ratio: f64,
+    seed: u64,
+) -> Result<ConversionJob, coach_core::CoreError> {
     use coach_core::model::{DataItemStatus, DataSplit, JobStatus};
 
-    let dev_ratio = body
-        .get("dev_ratio")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.2)
-        .clamp(0.0, 0.5) as f64;
-    let seed = body.get("seed").and_then(|v| v.as_u64()).unwrap_or(0x5EED);
-
-    state.storage.get_dataset(&dataset_id)?;
-    let items = state.storage.list_data_items(&dataset_id, None)?;
+    let items = storage.list_data_items(dataset_id, None)?;
 
     // Stratify: per label, assign `dev_ratio` share to dev (round-robin over
     // a seeded permutation), everything else to train.
@@ -947,8 +943,8 @@ pub async fn create_conversion(
                 let old = item.split.clone();
                 item.split = new_split;
                 item.updated_at = now();
-                state.storage.put_data_item(item.clone())?;
-                state.storage.append_item_history(DataItemHistory {
+                storage.put_data_item(item.clone())?;
+                storage.append_item_history(DataItemHistory {
                     id: new_id(),
                     item_id: item.id.clone(),
                     timestamp: now(),
@@ -958,7 +954,7 @@ pub async fn create_conversion(
                     new_value: serde_json::to_value(item.split.clone()).unwrap_or(serde_json::Value::Null),
                 })?;
             } else {
-                state.storage.put_data_item(item)?;
+                storage.put_data_item(item)?;
             }
         }
     }
@@ -966,21 +962,20 @@ pub async fn create_conversion(
 
     // Dataset hash chain entry: sha256 over sorted (item, status, split).
     let mut hash_input = String::new();
-    for item in state.storage.list_data_items(&dataset_id, None)? {
+    for item in storage.list_data_items(dataset_id, None)? {
         hash_input.push_str(&format!("{}|{:?}|{:?}\n", item.id, item.status, item.split));
     }
     let mut hasher = Sha256::new();
     hasher.update(hash_input.as_bytes());
     let dataset_hash = hex::encode(hasher.finalize());
 
-    let approved = state
-        .storage
-        .list_data_items(&dataset_id, Some(&DataItemStatus::Approved))?
+    let approved = storage
+        .list_data_items(dataset_id, Some(&DataItemStatus::Approved))?
         .len();
 
     let job = ConversionJob {
         id: new_id(),
-        dataset_id: dataset_id.clone(),
+        dataset_id: dataset_id.to_string(),
         pipeline: vec![
             "curation-readiness".into(),
             "stratified-split".into(),
@@ -1004,7 +999,28 @@ pub async fn create_conversion(
         created_at: now(),
         updated_at: now(),
     };
-    state.storage.put_conversion_job(job.clone())?;
+    storage.put_conversion_job(job.clone())?;
+    Ok(job)
+}
+
+/// Run the dataset curation-readiness pipeline:
+/// assign a stratified train/dev split over approved items
+/// (`POST /api/datasets/{id}/conversions`, body: dev_ratio, seed).
+#[utoipa::path(post, path = "/api/datasets/{id}/conversions", responses((status = 200, body = ConversionJob)))]
+pub async fn create_conversion(
+    State(state): State<AppState>,
+    AxumPath(dataset_id): AxumPath<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<ConversionJob>, ApiError> {
+    let dev_ratio = body
+        .get("dev_ratio")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.2)
+        .clamp(0.0, 0.5) as f64;
+    let seed = body.get("seed").and_then(|v| v.as_u64()).unwrap_or(0x5EED);
+
+    state.storage.get_dataset(&dataset_id)?;
+    let job = run_stratified_conversion(state.storage.as_ref(), &dataset_id, dev_ratio, seed)?;
     Ok(Json(job))
 }
 
@@ -1133,6 +1149,10 @@ pub struct ChunkRequest {
     /// created/looked up.
     #[serde(default)]
     pub dataset_id: Option<String>,
+    /// Provider context window (tokens) used for the context-fit analysis.
+    /// Defaults to 8192 when absent.
+    #[serde(default = "crate::providers::default_num_ctx_pub")]
+    pub num_ctx: u32,
     /// Default kebab-case label applied to all produced items.
     #[serde(default)]
     pub label: Option<String>,
@@ -1143,6 +1163,9 @@ pub struct ChunkResponse {
     pub dataset_id: String,
     pub created_items: usize,
     pub skipped_existing: usize,
+    /// Deterministic context-fit analysis (chars/words/lines/est. tokens vs.
+    /// num_ctx-derived budget) — no LLM involved.
+    pub context_fit: serde_json::Value,
 }
 
 /// Split a source document into sentence-ish chunks.
@@ -1320,6 +1343,8 @@ pub async fn chunk_source(
                 subject: None,
                 predicate: None,
                 object: None,
+                spans: None,
+                ..Default::default()
             },
             label: label.clone(),
             kind: DataItemKind::Example,
@@ -1334,7 +1359,10 @@ pub async fn chunk_source(
         created += 1;
     }
 
+    let pcfg = crate::pipeline_config::PipelineConfig::load(&state.data_dir);
+    let context_fit = crate::pipeline_config::context_fit(&doc.content, body.num_ctx, &pcfg);
     Ok(Json(ChunkResponse {
+        context_fit,
         dataset_id,
         created_items: created,
         skipped_existing: skipped,
@@ -1349,6 +1377,35 @@ pub async fn get_source(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<coach_core::model::SourceDoc>, ApiError> {
     Ok(Json(state.storage.get_source_doc(&id)?))
+}
+
+/// Raw source content (`GET /api/sources/{id}/content`, query `download=1`
+/// forces a file attachment; default serves text for inline viewing). The
+/// content comes from the storage doc — no arbitrary disk access.
+#[utoipa::path(get, path = "/api/sources/{id}/content")]
+pub async fn get_source_content(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<axum::response::Response, ApiError> {
+    let doc = state.storage.get_source_doc(&id)?;
+    let download = params
+        .get("download")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false);
+    let builder = axum::response::Response::builder().status(200);
+    let builder = if download {
+        let safe_name = doc.name.replace(['/', '\\', ':'], "_");
+        let name = if safe_name.is_empty() { format!("source-{id}.txt") } else { format!("{safe_name}.txt") };
+        builder
+            .header("content-type", "application/octet-stream")
+            .header("content-disposition", format!("attachment; filename=\"{name}\""))
+    } else {
+        builder.header("content-type", "text/plain; charset=utf-8")
+    };
+    builder
+        .body(axum::body::Body::from(doc.content))
+        .map_err(|e| ApiError::from(coach_core::CoreError::Io(std::io::Error::other(e))))
 }
 
 // ---------------------------------------------------------------------------
@@ -1369,6 +1426,21 @@ pub struct AnnotateRequest {
     /// Optional model override for this call (falls back to provider.model).
     #[serde(default)]
     pub model: Option<String>,
+    /// Multi-label mode (textcat multi_label): the model assigns several
+    /// labels per item; the response format becomes {"labels": [...]}.
+    #[serde(default)]
+    pub multi_label: bool,
+    /// Run id / target component, rendered into the default instruction
+    /// template's frontmatter (cosmetic, for logs).
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub target_component: Option<String>,
+    /// Deterministischer Vokabular-Check. `true`/fehlend = unbekannte Labels
+    /// verwerfen (bisheriges Verhalten). `false` = Item behalten, unbekannte
+    /// Labels in `notes` markieren (User-Entscheidung, Karte 4).
+    #[serde(default)]
+    pub strict_labels: Option<bool>,
 }
 
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
@@ -1380,7 +1452,7 @@ pub struct AnnotateResponse {
 
 /// Extract the first JSON object from a model response (models often wrap
 /// JSON in prose or code fences).
-fn extract_json(text: &str) -> Option<Value> {
+pub(crate) fn extract_json(text: &str) -> Option<Value> {
     let cleaned = text.trim();
     let stripped = cleaned
         .strip_prefix("```json")
@@ -1505,16 +1577,72 @@ pub async fn annotate_items_core(
         }
 
         let instruction = if body.instruction.trim().is_empty() {
-            "Classify each text into exactly one of the given labels.".to_string()
+            // New-style template (has {output_format}): render run-level
+            // placeholders now; {labels}/{text} are replaced per item below.
+            // A saved override wins over the builtin template.
+            let tpl = crate::routes::prompts::builtin_content(
+                "builtin-annotate-default",
+                crate::routes::prompts::ANNOTATE_DEFAULT_TEMPLATE.to_string(),
+            );
+            if tpl.contains("{output_format}") {
+                let mode = if body.multi_label { "multi_label" } else { "single_label" };
+                let out_fmt = if body.multi_label {
+                    "Respond ONLY with a JSON object: {\"labels\": [\"<all applicable labels from the vocabulary>\"], \"reasoning\": \"<one short sentence>\"}. A label applies only if the item's text supports it."
+                } else {
+                    "Respond ONLY with a JSON object: {\"label\": \"<exactly one label from the vocabulary>\", \"reasoning\": \"<one short sentence>\"}. Choose the single best-fitting label."
+                };
+                tpl.replace("{run_id}", body.run_id.as_deref().unwrap_or("-"))
+                    .replace("{target_component}", body.target_component.as_deref().unwrap_or("textcat"))
+                    .replace("{target_mode}", mode)
+                    .replace("{output_format}", out_fmt)
+            } else {
+                tpl
+            }
         } else {
             body.instruction.trim().to_string()
         };
-        let prompt = format!(
-            "{instruction}\n\nAllowed labels (choose exactly one, output as JSON):\n{}\n\nText:\n{}\n\nRespond with ONLY a JSON object: {{\"label\": \"<one label>\", \"reasoning\": \"one short sentence\"}}",
-            label_list.iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n"),
-            truncate_text(&text, 4000),
-        );
+        // New-style templates carry vocabulary/item sections themselves — no
+        // spec tail. Old templates keep the backward-compatible append below.
+        let is_structured_template = body.instruction.trim().is_empty()
+            && instruction.contains("## Item");
+        let has_labels_slot = instruction.contains("{labels}");
+        let has_text_slot = instruction.contains("{text}");
+        // Render supported placeholders INSIDE the user template. The fixed
+        // spec block below is appended ONLY for old-style templates.
+        let instruction = instruction
+            .replace("{labels}", &label_list.join(", "))
+            .replace("{text}", &text);
+        let spec_line = if body.multi_label {
+            "Respond with ONLY a JSON object: {\"labels\": [\"<label>\", ...], \"reasoning\": \"one short sentence\"}"
+        } else {
+            "Respond with ONLY a JSON object: {\"label\": \"<one label>\", \"reasoning\": \"one short sentence\"}"
+        };
+        let tail = if is_structured_template {
+            String::new()
+        } else if has_labels_slot && has_text_slot {
+            format!("\n\n{spec_line}")
+        } else {
+            format!(
+                "\n\nAllowed labels ({}):\n{}\n\nText (truncated at 4000 chars):\n{}\n\n{spec_line}",
+                if body.multi_label { "choose ALL that apply, output as JSON" } else { "choose exactly one, output as JSON" },
+                label_list.iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n"),
+                truncate_text(&text, 4000),
+            )
+        };
+        let prompt = format!("{instruction}{tail}");
 
+        // Vibe providers run via the CLI (same as the assistant chat) — the
+        // direct HTTP path below is OpenAI-compatible only.
+        let content = if provider.kind == crate::providers::ProviderKind::Vibe {
+            match crate::routes::assistant::call_model_once(&state, &provider, &[json!({"role": "user", "content": prompt})]).await {
+                Ok(c) => c,
+                Err(e) => {
+                    failed += 1;
+                    errors.push(format!("item {item_id}: {}", e.0));
+                    continue;
+                }
+            }
+        } else {
         let payload = json!({
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
@@ -1552,10 +1680,11 @@ pub async fn annotate_items_core(
                 continue;
             }
         };
-        let content = completion["choices"][0]["message"]["content"]
+        completion["choices"][0]["message"]["content"]
             .as_str()
             .unwrap_or("")
-            .to_string();
+            .to_string()
+        };
         let Some(parsed) = extract_json(&content) else {
             failed += 1;
             errors.push(format!(
@@ -1564,16 +1693,62 @@ pub async fn annotate_items_core(
             ));
             continue;
         };
-        let new_label = parsed
-            .get("label")
-            .and_then(|l| l.as_str())
-            .map(|s| s.trim().to_lowercase().replace(' ', "-"))
-            .unwrap_or_default();
-        if !label_list.contains(&new_label) {
+        // Multi-label: {"labels": [...]} — every entry against the vocabulary;
+        // single-label: one label, exactly as before. strict_labels=false
+        // (User-Entscheidung in Karte 4) hält das Item fest und markiert
+        // unbekannte Labels in den Notes statt es zu verwerfen.
+        let strict = body.strict_labels.unwrap_or(true);
+        let (new_label, model_labels, unknown_labels) = if body.multi_label {
+            let chosen: Vec<String> = parsed
+                .get("labels")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|l| l.as_str())
+                        .map(|s| s.trim().to_lowercase().replace(' ', "_").replace('-', "_"))
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let mut seen = std::collections::BTreeSet::new();
+            let mut ok: Vec<String> = Vec::new();
+            let mut unknown: Vec<String> = Vec::new();
+            for l in chosen {
+                if !seen.insert(l.clone()) {
+                    continue;
+                }
+                if label_list.contains(&l) {
+                    ok.push(l);
+                } else {
+                    unknown.push(l);
+                }
+            }
+            let first = ok.first().cloned().unwrap_or_default();
+            (first, ok, unknown)
+        } else {
+            let one = parsed
+                .get("label")
+                .and_then(|l| l.as_str())
+                .map(|s| s.trim().to_lowercase().replace(' ', "_").replace('-', "_"))
+                .unwrap_or_default();
+            let unknown = if !one.is_empty() && !label_list.contains(&one) {
+                vec![one.clone()]
+            } else {
+                Vec::new()
+            };
+            (one.clone(), vec![one], unknown)
+        };
+        let in_vocab = !new_label.is_empty() && unknown_labels.is_empty();
+        if strict && !in_vocab {
             failed += 1;
             errors.push(format!(
                 "item {item_id}: model label \"{new_label}\" not in allowed labels"
             ));
+            continue;
+        }
+        if new_label.is_empty() {
+            failed += 1;
+            errors.push(format!("item {item_id}: model returned no usable label"));
             continue;
         }
         let reasoning = parsed
@@ -1584,12 +1759,29 @@ pub async fn annotate_items_core(
 
         let mut updated = item.clone();
         let old_label = updated.label.clone();
-        if updated.label != new_label || !reasoning.is_empty() {
+        let old_labels = updated.input_fields.labels.clone();
+        if updated.label != new_label
+            || !reasoning.is_empty()
+            || old_labels != model_labels
+            || !unknown_labels.is_empty()
+        {
             updated.label = new_label.clone();
-            updated.notes = Some(if reasoning.is_empty() {
+            updated.input_fields.labels = model_labels.clone();
+            // Nicht-strikter Modus: unbekannte Labels bleiben drin, werden in
+            // den Notes für die Curation markiert. (Strikter Modus bricht
+            // oben bereits ab, bevor hier etwas verändert wird.)
+            let note = if reasoning.is_empty() {
                 format!("ai-annotated via provider {}", provider.name)
             } else {
                 format!("ai-annotated via provider {}: {}", provider.name, reasoning)
+            };
+            updated.notes = Some(if unknown_labels.is_empty() {
+                note
+            } else {
+                format!(
+                    "{note} — unknown labels (not in vocabulary): {}",
+                    unknown_labels.join(", ")
+                )
             });
             updated.status = DataItemStatus::Raw; // draft: stays raw until review
             updated.updated_at = now();
@@ -1629,7 +1821,7 @@ pub async fn annotate_items_blocking(
         .map_err(|e| CoreError::Serialization(e))
 }
 
-fn truncate_text(text: &str, max: usize) -> String {
+pub(crate) fn truncate_text(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
@@ -1749,22 +1941,14 @@ pub async fn dataset_validation(
     })))
 }
 
-/// DocBin conversion of the export payload (`GET
-/// /api/datasets/{id}/export/docbin?split=train`): forwards the item records
-/// to the render worker (which owns the spaCy tokenization + serialization),
-/// returns the resulting `.spacy` binary. The worker therefore must be
-/// running (sidebar → Serve-ready render worker), same as for Visualize.
-#[utoipa::path(
-    get,
-    path = "/api/datasets/{id}/export/docbin",
-    params(("id" = String, Path)),
-    responses((status = 200, body = Vec<u8>))
-)]
-pub async fn export_docbin(
-    State(state): State<AppState>,
-    AxumPath(dataset_id): AxumPath<String>,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> Result<axum::response::Response, ApiError> {
+/// Render a `.spacy` DocBin via the render worker — shared body of
+/// export_docbin and the data-run export bundle. Requires a registered
+/// worker (same convention as the visualize proxy).
+pub(crate) async fn render_docbin_bytes(
+    state: &AppState,
+    dataset_id: &str,
+    wanted_split: Option<coach_core::model::DataSplit>,
+) -> Result<Vec<u8>, coach_core::CoreError> {
     use coach_core::model::{DataItemStatus, DataSplit};
 
     // Worker must be up; we pick the first registered one (same convention
@@ -1778,17 +1962,10 @@ pub async fn export_docbin(
             "no render worker registered — start one via Settings/Visualize first".into(),
         ))?;
     let worker_url = format!("http://127.0.0.1:{}", worker.port);
-    // Optional split filter (?split=train|dev|eval) so training and dev
-    // DocBins can be downloaded separately — spaCy needs both files apart.
-    let wanted_split = params.get("split").map(|s| match s.as_str() {
-        "dev" => DataSplit::Dev,
-        "eval" => DataSplit::Eval,
-        _ => DataSplit::Train,
-    });
 
-    let items = state.storage.list_data_items(&dataset_id, None)?;
+    let items = state.storage.list_data_items(dataset_id, None)?;
     if items.is_empty() {
-        return Err(coach_core::CoreError::Conflict("dataset has no items".into()).into());
+        return Err(coach_core::CoreError::Conflict("dataset has no items".into()));
     }
 
     let records: Vec<serde_json::Value> = items
@@ -1840,9 +2017,38 @@ pub async fn export_docbin(
         .get("docbin_b64")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let bytes = base64_bytes(payload_b64).ok_or_else(|| {
+    base64_bytes(payload_b64).ok_or_else(|| {
         coach_core::CoreError::Conflict("worker returned invalid base64".into())
-    })?;
+    })
+}
+
+/// DocBin conversion of the export payload (`GET
+/// /api/datasets/{id}/export/docbin?split=train`): forwards the item records
+/// to the render worker (which owns the spaCy tokenization + serialization),
+/// returns the resulting `.spacy` binary. The worker therefore must be
+/// running (sidebar → Serve-ready render worker), same as for Visualize.
+#[utoipa::path(
+    get,
+    path = "/api/datasets/{id}/export/docbin",
+    params(("id" = String, Path)),
+    responses((status = 200, body = Vec<u8>))
+)]
+pub async fn export_docbin(
+    State(state): State<AppState>,
+    AxumPath(dataset_id): AxumPath<String>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<axum::response::Response, ApiError> {
+    use coach_core::model::DataSplit;
+
+    // Optional split filter (?split=train|dev|eval) so training and dev
+    // DocBins can be downloaded separately — spaCy needs both files apart.
+    let wanted_split = params.get("split").map(|s| match s.as_str() {
+        "dev" => DataSplit::Dev,
+        "eval" => DataSplit::Eval,
+        _ => DataSplit::Train,
+    });
+
+    let bytes = render_docbin_bytes(&state, &dataset_id, wanted_split).await?;
 
     axum::response::Response::builder()
         .status(200)
@@ -2221,8 +2427,11 @@ fn write_step_config_named(step: &str, name: &str, value: &serde_json::Value) ->
 
 
 /// Generate a draft spaCy `config.cfg` (`GET /api/datasets/{id}/config-cfg`)
-/// for `spacy train`: textcat pipeline with the dataset's label vocabulary,
-/// lang de. Platform-agnostic draft — adjust after first run if needed.
+/// for `spacy train`. The pipeline block follows the owning run's target
+/// schema ("Variante A: ein Schema pro Run") — textcat, spancat or ner with
+/// the chosen architecture; the dataset's label vocabulary fills the labels.
+/// Falls back to the legacy textcat/TextCatBOW draft when the run has no
+/// target schema. Platform-agnostic draft — adjust after first run if needed.
 #[utoipa::path(get, path = "/api/datasets/{id}/config-cfg", responses((status = 200)))]
 pub async fn export_config_cfg(
     State(state): State<AppState>,
@@ -2235,50 +2444,32 @@ pub async fn export_config_cfg(
     labels.dedup();
     let labels_str = labels.join(", ");
 
-    let cfg = format!(
-        r#"# Generated draft config for dataset "{name}" ({lang})
-# Labels detected: {labels}
-# Usage: spacy train config.cfg --output training/ --paths.train train.spacy --paths.dev dev.spacy
-[paths]
-train = "train.spacy"
-dev = "dev.spacy"
+    // Target schema of the run owning this dataset; the schema (component +
+    // architecture + mode) drives pipeline and classes in the draft.
+    let export_config = state
+        .storage
+        .list_data_runs(None)?
+        .into_iter()
+        .find(|r| r.dataset_id.as_deref() == Some(&dataset_id))
+        .and_then(|run| run.stages.as_array().cloned())
+        .and_then(|stages| {
+            stages
+                .iter()
+                .find(|s| {
+                    s.get("kind").and_then(|k| k.as_str()) == Some("export")
+                })
+                .cloned()
+        })
+        .and_then(|stage| stage.get("config").cloned());
+    let target = export_config.and_then(|c| {
+        crate::routes::target_schema::parse_target(&c)
+    });
 
-[system]
-gpu_allocator = null
-
-[nlp]
-lang = "{lang}"
-pipeline = ["textcat"]
-batch_size = 1000
-
-[nlp.tokenizer]
-@tokenizers = "spacy.Tokenizer.v1"
-
-[components]
-
-[components.textcat]
-factory = "textcat"
-
-[components.textcat.model]
-@architectures = "spacy.TextCatBOW.v2"
-exclusive_classes = true
-ngram_size = 1
-no_shared_table = false
-
-[training]
-train_batch_size = 64
-dev_batch_size = 64
-patience = 1600
-max_epochs = 0
-dropout = 0.1
-
-[training.logger]
-@loggers = "spacy.ConsoleLogger.v1"
-"#,
-        name = dataset.name,
-        lang = "de",
-        labels = labels_str,
-    );
+    let cfg = render_cfg(
+        &dataset.name,
+        &labels_str,
+        target.as_ref(),
+    )?;
 
     Ok(axum::response::Response::builder()
         .status(200)
@@ -2289,4 +2480,316 @@ dropout = 0.1
         )
         .body(axum::body::Body::from(cfg))
         .map_err(|e| coach_core::CoreError::Serialization(serde_json::Error::io(std::io::Error::other(e))))?)
+}
+
+/// Compose the draft config body from the target schema. Per component:
+/// the pipeline line, the factory block, the chosen architecture and the
+/// training score weights. `exclusive_classes` follows the textcat mode.
+pub(crate) fn render_cfg(
+    dataset_name: &str,
+    labels_str: &str,
+    target: Option<&crate::routes::target_schema::TargetSchema>,
+) -> Result<String, coach_core::CoreError> {
+    let (component, architecture, mode, spans_key) = match target {
+        Some(t) => (
+            t.component.clone(),
+            t.architecture.clone(),
+            t.mode.clone(),
+            if t.spans_key.is_empty() { "sc_key".to_string() } else { t.spans_key.clone() },
+        ),
+        // Legacy fallback: the pre-schema textcat/BOW draft.
+        None => (
+            "textcat".to_string(),
+            "spacy.TextCatBOW.v2".to_string(),
+            "single_label".to_string(),
+            String::new(),
+        ),
+    };
+    let exclusive = mode != "multi_label";
+
+    let components_block = match component.as_str() {
+        // HashEmbedCNN sub-block shared by all tok2vec-backed architectures.
+        "textcat" => {
+            let embed = r#"[components.textcat.model.tok2vec.embed]
+@architectures = "spacy.HashEmbedCNN.v2"
+pretrained_vectors = null
+width = 96
+depth = 4
+embed_size = 2000
+window_size = 1
+maxout_pieces = 3
+subword_features = true
+"#;
+            match architecture.as_str() {
+                "" | "spacy.TextCatBOW.v2" | "spacy.TextCatBOW.v3" => format!(
+                    r#"[components.textcat]
+factory = "textcat"
+
+[components.textcat.model]
+@architectures = "{architecture}"
+exclusive_classes = {exclusive}
+ngram_size = 1
+no_shared_table = false
+"#,
+                ),
+                "spacy.TextCatEnsemble.v2" => format!(
+                    r#"[components.textcat]
+factory = "textcat"
+
+[components.textcat.model]
+@architectures = "{architecture}"
+exclusive_classes = {exclusive}
+pretrained_vectors = null
+
+[components.textcat.model.tok2vec]
+@architectures = "spacy.Tok2Vec.v2"
+
+[components.textcat.model.linear_model]
+@architectures = "spacy.TextCatBOW.v2"
+exclusive_classes = {exclusive}
+ngram_size = 1
+no_shared_table = true
+"#, 
+                ) + embed,
+                "spacy.TextCatReduce.v1" => format!(
+                    r#"[components.textcat]
+factory = "textcat"
+
+[components.textcat.model]
+@architectures = "{architecture}"
+exclusive_classes = {exclusive}
+pretrained_vectors = null
+
+[components.textcat.model.tok2vec]
+@architectures = "spacy.Tok2Vec.v2"
+"#,
+                ) + embed,
+                "spacy.TextCatParametricAttention.v1" => format!(
+                    r#"[components.textcat]
+factory = "textcat"
+
+[components.textcat.model]
+@architectures = "{architecture}"
+exclusive_classes = {exclusive}
+pretrained_vectors = null
+
+[components.textcat.model.tok2vec]
+@architectures = "spacy.Tok2Vec.v2"
+
+[components.textcat.model.attention]
+@architectures = "spacy.ParametricAttention.v2"
+nO = null
+"#,
+                ) + embed,
+                "spacy.TextCatCNN.v2" => format!(
+                    r#"[components.textcat]
+factory = "textcat"
+
+[components.textcat.model]
+@architectures = "{architecture}"
+exclusive_classes = {exclusive}
+pretrained_vectors = null
+
+[components.textcat.model.tok2vec]
+@architectures = "spacy.Tok2Vec.v2"
+"#,
+                ) + embed,
+                other => {
+                    return Err(coach_core::CoreError::InvalidQuery(format!(
+                        "unknown textcat architecture in draft config: {other}"
+                    )))
+                }
+            }
+        }
+        "spancat" => format!(
+            r#"[components.spancat]
+factory = "spancat"
+max_positive = null
+positive_label = null
+threshold = 0.5
+spans_key = "{spans_key}"
+suggester = {{"@misc": "spacy.ngram_suggester.v1", "sizes": [1, 2, 3, 4, 5, 6, 7]}}
+
+[components.spancat.model]
+@architectures = "spacy.SpanCategorizer.v2"
+
+[components.spancat.model.listener]
+@architectures = "spacy.SpanListener.v1"
+pooling = {{"@layers": "spacy.reduce_mean.v1"}}
+
+[components.spancat.model.tok2vec]
+@architectures = "spacy.Tok2Vec.v2"
+"#,
+        ),
+        "ner" => format!(
+            r#"[components.ner]
+factory = "ner"
+
+[components.ner.model]
+@architectures = "spacy.TransitionBasedParser.v2"
+hidden_width = 64
+maxout_pieces = 3
+use_upper = true
+n_history = 1
+
+[components.ner.model.tok2vec]
+@architectures = "spacy.Tok2Vec.v2"
+"#,
+        ),
+        // Token-level, tok2vec-backed: shared shape, factory + weight differ.
+        "tagger" | "morphologizer" | "senter" | "dependency_parser" | "edit_tree_lemmatizer" => {
+            let factory = match component.as_str() {
+                "morphologizer" => "morphologizer",
+                "dependency_parser" => "parser",
+                other => other,
+            };
+            let morph_extra = if component == "morphologizer" {
+                "labels = [\"PUNCT\"]\n"
+            } else {
+                ""
+            };
+            format!(
+                r#"[components.{factory}]
+factory = "{factory}"
+{morph_extra}
+[components.{factory}.model]
+@architectures = "spacy.TransitionBasedParser.v2"
+hidden_width = 64
+maxout_pieces = 3
+use_upper = true
+
+[components.{factory}.model.tok2vec]
+@architectures = "spacy.Tok2Vec.v2"
+
+[components.{factory}.model.tok2vec.embed]
+@architectures = "spacy.MultiHashEmbed.v2"
+width = 96
+attrs = ["NORM", "PREFIX", "SUFFIX", "SHAPE"]
+rows = [5000, 1000, 2500, 2500]
+include_static_vectors = false
+
+[components.{factory}.model.tok2vec.encode]
+@architectures = "spacy.MaxoutWindowEncoder.v2"
+width = 96
+depth = 4
+window_size = 1
+maxout_pieces = 3
+"#,
+            )
+        }
+        // Pretraining: separate `spacy pretrain` entry point — the [training]
+        // block is inert for this schema (draft still ships one for the UI).
+        "tok2vec_pretrain" => format!(
+            r#"[components.tok2vec]
+factory = "tok2vec"
+
+[components.tok2vec.model]
+@architectures = "spacy.Tok2Vec.v2"
+
+[components.tok2vec.model.embed]
+@architectures = "spacy.MultiHashEmbed.v2"
+width = 96
+attrs = ["NORM", "PREFIX", "SUFFIX", "SHAPE"]
+rows = [5000, 1000, 2500, 2500]
+include_static_vectors = false
+
+[components.tok2vec.model.encode]
+@architectures = "spacy.MaxoutWindowEncoder.v2"
+width = 96
+depth = 4
+window_size = 1
+maxout_pieces = 3
+
+[pretrain]
+max_epochs = 500
+dropout = 0.1
+n_save_every = 100
+batch_size = 3000
+
+[pretrain.objective]
+@architectures = "spacy.PretrainCharacters.v1"
+maxout_pieces = 3
+hidden_size = 96
+n_characters = 100
+"#,
+        ),
+        // Transformer fine-tuning requires the spacy-transformers package.
+        "transformer_finetune" => format!(
+            r#"# Note: requires `pip install spacy-transformers` and a compatible HF model.
+[components.transformer]
+factory = "transformer"
+
+[components.transformer.model]
+@architectures = "spacy-transformers.TransformerModel.v3"
+name = "bert-base-uncased"
+tokenizer_config = {{"use_fast": true}}
+transformer_max_batch_size = 4
+
+[components.transformer.set_extra_annotations]
+@annotation_setters = "spacy-transformers.null_annotation_setter.v1"
+"#,
+        ),
+        other => {
+            return Err(coach_core::CoreError::InvalidQuery(format!(
+                "config.cfg derivation for component \"{other}\" is not implemented yet (plan phase 5-7)"
+            )))
+        }
+    };
+
+    let score_weight = match component.as_str() {
+        "textcat" => "cats_score = 1.0\n",
+        "spancat" => "spancat_f = 1.0\n",
+        "tagger" => "tag_acc = 1.0\n",
+        "morphologizer" => "morph_acc = 1.0\n",
+        "senter" => "sents_f = 1.0\n",
+        "dependency_parser" => "deps_las = 1.0\n",
+        "edit_tree_lemmatizer" => "lemma_acc (token-tag) = 1.0\n",
+        // Pretraining/finetuning score via their own metrics; keep neutral.
+        _ => "ents_f = 1.0\n",
+    };
+
+    let cfg = format!(
+        r#"# Generated draft config for dataset "{name}"
+# Target schema: component={component}, architecture={architecture}, mode={mode}
+# Labels detected: {labels}
+# Usage: spacy train config.cfg --output training/ --paths.train train.spacy --paths.dev dev.spacy
+[paths]
+train = "train.spacy"
+dev = "dev.spacy"
+
+[system]
+gpu_allocator = null
+
+[nlp]
+lang = "de"
+pipeline = ["{component}"]
+batch_size = 1000
+
+[nlp.tokenizer]
+@tokenizers = "spacy.Tokenizer.v1"
+
+[components]
+
+{components_block}
+[training]
+train_batch_size = 64
+dev_batch_size = 64
+patience = 1600
+max_epochs = 0
+dropout = 0.1
+
+[training.score_weights]
+{score_weight}
+[training.logger]
+@loggers = "spacy.ConsoleLogger.v1"
+"#,
+        name = dataset_name,
+        labels = labels_str,
+        component = component,
+        architecture = architecture,
+        mode = mode,
+        components_block = components_block,
+        score_weight = score_weight,
+    );
+    Ok(cfg)
 }

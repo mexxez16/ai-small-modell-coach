@@ -9,8 +9,14 @@
   --color-bg: #f6f7f9;
   --color-surface: #ffffff;
   --color-surface-raised: #ffffff;
+  /* Card surface: on light the same as surface; dark theme uses a cooler,
+     bluer value for depth between bg and text. */
+  --color-surface-card: #ffffff;
+  /* Code editor surface: pure white on light, pure black on dark theme */
+  --color-editor-bg: #ffffff;
   --color-border: #c9cfd8;
   --color-border-strong: #9aa4b2;
+  --color-surface-hover: #eef1f5;
 
   --color-text: #161b22;
   --color-text-muted: #48515e;
@@ -84,11 +90,14 @@
 }
 
 [data-theme="dark"] {
-  --color-bg: #10141b;
+  --color-bg: #0f0f0f;
   --color-surface: #171c26;
   --color-surface-raised: #1d2430;
+  --color-surface-card: #0c162a;
   --color-border: #2a3344;
   --color-border-strong: #3c485e;
+  --color-surface-hover: #232a36;
+  --color-editor-bg: #000000;
 
   --color-text: #fbfcfe;
   --color-text-muted: #c8d1dd;

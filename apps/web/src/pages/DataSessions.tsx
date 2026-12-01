@@ -5,6 +5,7 @@ import {
   type DataRun,
   type DataSession,
 } from "../api/client";
+import { shortDate } from "../format";
 
 /**
  * Training-data sessions: groups of data-runs sharing one curation goal.
@@ -77,23 +78,23 @@ export default function DataSessions() {
   );
 
   return (
-    <div>
+    <div className="page-stack">
       <div className="page-header">
         <h1>Training Data Sessions</h1>
         <p>
-          Gruppen von Kuratierungs-Pipelines: jede Session bündelt mehrere Data-Runs
-          (z.B. Varianten derselben Quelle) bis zu fertig kuratierten Trainingsdaten.
+          Groups of curation pipelines: every session bundles several data runs
+          (e.g. variants of the same source) up to fully curated training data.
         </p>
       </div>
 
-      {error && <div className="empty-state">{error}</div>}
+      {error && <div className="form-error">{error}</div>}
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <h3>Neue Session anlegen</h3>
+      <div className="card">
+        <h3 className="card-title">Create a new session</h3>
         <div className="field-row" style={{ flexWrap: "wrap", gap: 8 }}>
           <input
             className="input"
-            placeholder="Session-Name"
+            placeholder="Session name"
             value={name}
             onChange={(e) => setName(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && void createSession()}
@@ -101,7 +102,7 @@ export default function DataSessions() {
           />
           <input
             className="input"
-            placeholder="Notizen (optional)"
+            placeholder="Notes (optional)"
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
             style={{ width: 320 }}
@@ -111,7 +112,7 @@ export default function DataSessions() {
             disabled={busy || !name.trim()}
             onClick={() => void createSession()}
           >
-            Session anlegen
+            Create session
           </button>
         </div>
       </div>
@@ -119,20 +120,21 @@ export default function DataSessions() {
       <div className="field-row" style={{ marginBottom: 8 }}>
         <input
           className="input"
-          placeholder="Sessions filtern…"
+          placeholder="Filter sessions…"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           style={{ width: 240 }}
         />
       </div>
 
-      <table className="table">
-        <thead>
+      <div className="card">
+        <table className="table">
+          <thead>
           <tr>
             <th>Name</th>
-            <th>Notizen</th>
+            <th>Notes</th>
             <th>Runs</th>
-            <th>Aktualisiert</th>
+            <th>Updated</th>
             <th />
           </tr>
         </thead>
@@ -140,7 +142,7 @@ export default function DataSessions() {
           {visible.length === 0 && (
             <tr>
               <td colSpan={5}>
-                Noch keine Data-Sessions — oben anlegen, dann Runs hinzufügen.
+                No data sessions yet — create one above, then add runs.
               </td>
             </tr>
           )}
@@ -152,19 +154,19 @@ export default function DataSessions() {
                 <td style={{ maxWidth: 320, overflow: "hidden", textOverflow: "ellipsis" }}>
                   {s.notes || "—"}
                 </td>
-                <td>{runs.length}</td>
-                <td>{new Date(s.updated_at).toLocaleString()}</td>
+                <td className="num">{runs.length}</td>
+                <td>{shortDate(s.updated_at)}</td>
                 <td>
                   <div className="field-row" style={{ gap: 6, marginBottom: 0 }}>
                     <Link className="button" to={`/training-data/sessions/${s.id}`}>
-                      Öffnen
+                      Open
                     </Link>
                     <button
-                      className="button button-ghost"
+                      className="button button-danger"
                       onClick={() => void removeSession(s.id)}
-                      title="Session löschen (Runs bleiben erhalten)"
+                      title="Delete the session (runs are kept)"
                     >
-                      Löschen
+                      Delete
                     </button>
                   </div>
                 </td>
@@ -172,7 +174,8 @@ export default function DataSessions() {
             );
           })}
         </tbody>
-      </table>
+        </table>
+      </div>
     </div>
   );
 }

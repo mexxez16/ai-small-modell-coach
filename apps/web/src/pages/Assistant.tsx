@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { api, AssistantProfile, AssistantProposal } from "../api/client";
+import { shortDate } from "../format";
 
 type DatasetProfile = {
   dataset_id: string;
@@ -21,13 +22,13 @@ type SpacyInfo = {
 };
 
 const KNOWN_TOOLS = [
-  { id: "docs_search", label: "Doku-Suche (docs_search)" },
-  { id: "get_data_profile", label: "Datenprofil (get_data_profile)" },
+  { id: "docs_search", label: "Docs search (docs_search)" },
+  { id: "get_data_profile", label: "Data profile (get_data_profile)" },
   { id: "get_app_status", label: "App-Status (get_app_status)" },
   { id: "get_run_status", label: "Run-Status (get_run_status)" },
-  { id: "propose_step_config", label: "Step-Config vorschlagen" },
-  { id: "propose_goal", label: "Trainings-Ziel vorschlagen" },
-  { id: "handoff", label: "Weiterleiten (handoff)" },
+  { id: "propose_step_config", label: "Suggest step config" },
+  { id: "propose_goal", label: "Suggest training goal" },
+  { id: "handoff", label: "Hand off (handoff)" },
 ];
 
 export default function Assistant() {
@@ -86,7 +87,7 @@ export default function Assistant() {
         ...draft,
         starter_prompts: draft.starter_prompts.filter((line) => line.trim()),
       });
-      setSavedNote(`Profil ${draft.name} gespeichert.`);
+      setSavedNote(`Profile "${draft.name}" saved.`);
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -144,24 +145,25 @@ export default function Assistant() {
   };
 
   return (
-    <div>
+    <div className="page-stack">
       <div className="page-header">
-        <h1>Assistenten</h1>
+        <h1>Assistants</h1>
         <p>
-          Konfiguration der drei Assistent-Profile, die im Chat-Dock geführt werden:
-          „Small Model Coach“ (Organisator mit Weiterleitung), „Data“ (Trainingsdaten) und
-          „Finetuning“ (Sessions/Runs/Modelle). Nie ändert ein Assistent etwas selbst —
-          Vorschläge landen in der Warteschlange unten.
+          Configuration of the three assistant profiles handled in the chat
+          dock: “Small Model Coach” (organizer with routing), “Data” (training
+          data) and “Finetuning” (sessions/runs/models). An assistant never
+          changes anything itself — proposals land in the queue below.
         </p>
       </div>
 
-      {error && <div className="empty-state">{error}</div>}
+      {error && <div className="form-error">{error}</div>}
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <h3 style={{ marginTop: 0 }}>Modell für die Assistenten</h3>
+      <div className="card">
+        <h3 className="card-title">Model for the assistants</h3>
         {defaultOptions.length === 0 ? (
           <p className="stat-label" style={{ margin: 0 }}>
-            Kein OpenAI-kompatibler Provider vorhanden — zuerst in Settings → Chat providers anlegen.
+            No OpenAI-compatible provider yet — create one in Settings → Chat
+            providers first.
           </p>
         ) : (
           <div className="field-row">
@@ -169,9 +171,9 @@ export default function Assistant() {
               className="select"
               value={defaultProvider ?? ""}
               onChange={(event) => void saveDefault(event.target.value || null)}
-              aria-label="Standard-Provider für Assistenten"
+              aria-label="Default provider for assistants"
             >
-              <option value="">— automatisch (erster Provider) —</option>
+              <option value="">— automatic (first provider) —</option>
               {defaultOptions.map((provider) => (
                 <option key={provider.id} value={provider.id}>
                   {provider.name}
@@ -186,21 +188,21 @@ export default function Assistant() {
       {profiles.map((profile) => {
         const draft = draftFor(profile.id)!;
         return (
-          <div key={profile.id} className="card" style={{ marginBottom: 16 }}>
-            <h3 style={{ marginTop: 0 }}>{profile.name}</h3>
+          <div key={profile.id} className="card">
+            <h3 className="card-title">{profile.name}</h3>
             <p className="stat-label">{profile.description}</p>
             <div className="field-row">
-              <label className="stat-label" style={{ minWidth: 120 }}>System-Prompt</label>
+              <label className="stat-label" style={{ minWidth: 120 }}>System prompt</label>
               <textarea
                 className="text-input"
                 style={{ flex: 1, minHeight: 90, fontFamily: "var(--font-mono)" }}
                 value={draft.system_prompt}
                 onChange={(event) => patchDraft(profile.id, { system_prompt: event.target.value })}
-                aria-label={`System-Prompt ${profile.name}`}
+                aria-label={`System prompt ${profile.name}`}
               />
             </div>
             <div className="field-row">
-              <label className="stat-label" style={{ minWidth: 120 }}>Werkzeuge</label>
+              <label className="stat-label" style={{ minWidth: 120 }}>Tools</label>
               <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
                 {KNOWN_TOOLS.map((tool) => (
                   <label key={tool.id} style={{ display: "flex", gap: 4, alignItems: "center" }}>
@@ -221,61 +223,61 @@ export default function Assistant() {
               </div>
             </div>
             <div className="field-row">
-              <label className="stat-label" style={{ minWidth: 120 }}>Start-Prompts</label>
+              <label className="stat-label" style={{ minWidth: 120 }}>Start prompts</label>
               <textarea
                 className="text-input"
                 style={{ flex: 1, minHeight: 70, fontFamily: "var(--font-mono)" }}
                 value={draft.starter_prompts.join("\n")}
                 onChange={(event) => patchDraft(profile.id, { starter_prompts: event.target.value.split("\n") })}
-                aria-label={`Start-Prompts ${profile.name}`}
-                placeholder="Eine Zeile pro Chip"
+                aria-label={`Start prompts ${profile.name}`}
+                placeholder="One line per chip"
               />
             </div>
             <div className="field-row">
               <button className="button button-primary" onClick={() => void saveProfile(profile.id)}>
-                Speichern
+                Save
               </button>
               <button className="button button-ghost" onClick={() => patchDraft(profile.id, { ...profile })}>
-                Zurücksetzen
+                Reset
               </button>
             </div>
           </div>
         );
       })}
-      {savedNote && <p className="stat-label">{savedNote}</p>}
+      {savedNote && <p className="form-notice">{savedNote}</p>}
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <h3 style={{ marginTop: 0 }}>Vorschläge ({proposals.length})</h3>
+      <div className="card">
+        <h3 className="card-title">Proposals ({proposals.length})</h3>
         {proposals.length === 0 && (
-          <p className="stat-label" style={{ margin: 0 }}>Keine offenen Vorschläge.</p>
+          <p className="stat-label" style={{ margin: 0 }}>No open proposals.</p>
         )}
         {proposals.map((proposal) => (
           <div key={proposal.id} style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 12, marginBottom: 10 }}>
             <div className="field-row">
               <b>{proposal.summary}</b>
-              <span className="stat-label">{new Date(proposal.created_at).toLocaleString()}</span>
+              <span className="stat-label">{shortDate(proposal.created_at)}</span>
               <span className="badge badge-neutral">{proposal.kind}</span>
             </div>
             <pre style={{ fontSize: "var(--text-xs)", background: "var(--surface-alt, rgba(127,127,127,0.1))", padding: 8, borderRadius: 6, overflowX: "auto", maxHeight: 220 }}>
               {JSON.stringify(proposal.payload, null, 2)}
             </pre>
             <div className="field-row">
-              <button className="button button-primary" onClick={() => void decide(proposal.id, true)}>Annehmen</button>
-              <button className="button" onClick={() => void decide(proposal.id, false)}>Verwerfen</button>
+              <button className="button button-primary" onClick={() => void decide(proposal.id, true)}>Accept</button>
+              <button className="button" onClick={() => void decide(proposal.id, false)}>Reject</button>
             </div>
           </div>
         ))}
       </div>
 
       <div className="card" style={{ marginBottom: 16 }}>
-        <h3 style={{ marginTop: 0 }}>Datenprofil</h3>
-        {profile === null && <p className="stat-label">Lade…</p>}
-        {profile?.length === 0 && <p className="stat-label" style={{ margin: 0 }}>Noch keine Datasets.</p>}
+        <h3 className="card-title">Data profile</h3>
+        {profile === null && <p className="stat-label">Loading…</p>}
+        {profile?.length === 0 && <p className="stat-label" style={{ margin: 0 }}>No datasets yet.</p>}
         {profile?.map((dataset) => (
           <div key={dataset.dataset_id} style={{ marginBottom: 12 }}>
             <b>{dataset.name}</b>{" "}
             <span className="stat-label">
-              {dataset.items} Items · ohne Text: {dataset.items_without_text} · Duplikate: {dataset.duplicate_texts}
+              {dataset.items} Items · no text: {dataset.items_without_text} · duplicates: {dataset.duplicate_texts}
             </span>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
               {Object.entries(dataset.by_kind).map(([kind, count]) => (
@@ -287,21 +289,21 @@ export default function Assistant() {
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>spaCy-Umgebung &amp; Doku-Spiegel</h3>
+        <h3 className="card-title">spaCy environment &amp; docs mirror</h3>
         <div className="field-row">
-          <button className="button button-ghost" onClick={() => void probeSpacy()}>spaCy prüfen</button>
+          <button className="button button-ghost" onClick={() => void probeSpacy()}>Check spaCy</button>
         </div>
         {spacy && (
           <p className="stat-label" style={{ marginBottom: 12 }}>
-            spaCy-Umgebung ({spacy.python}):{" "}
+            spaCy environment ({spacy.python}):{" "}
             {spacy.installed
-              ? `installiert, Version ${spacy.spacy_version ?? "?"}, Modelle: ${spacy.installed_models?.join(", ") || "keine"}`
-              : `nicht installiert${spacy.error ? ` (${spacy.error})` : ""} — Beratung ohne spaCy-Grundlage möglich`}
+              ? `installed, version ${spacy.spacy_version ?? "?"}, models: ${spacy.installed_models?.join(", ") || "none"}`
+              : `not installed${spacy.error ? ` (${spacy.error})` : ""} — advice without a spaCy basis remains possible`}
           </p>
         )}
         <p className="stat-label">
-          Ziehe eine Doku-Version als lokalen Spiegel, damit die Assistenten Details nachschlagen
-          können — auch ohne installiertes spaCy. Versionen: {mirrorVersions.length ? mirrorVersions.join(", ") : "keine"}
+          Pull a docs version as a local mirror so the assistants can look up
+          details — even without installed spaCy. Versions: {mirrorVersions.length ? mirrorVersions.join(", ") : "none"}
         </p>
         <div className="field-row">
           <input
@@ -309,21 +311,21 @@ export default function Assistant() {
             style={{ fontFamily: "var(--font-mono)", minWidth: 160 }}
             value={docsVersion}
             onChange={(event) => setDocsVersion(event.target.value)}
-            aria-label="spaCy-Doku-Version"
+            aria-label="spaCy docs version"
           />
-          <button className="button button-primary" onClick={() => void pullDocs()}>Docs spiegeln</button>
+          <button className="button button-primary" onClick={() => void pullDocs()}>Mirror docs</button>
         </div>
         <div className="field-row" style={{ marginTop: 8 }}>
           <input
             className="text-input"
             style={{ flex: 1 }}
-            placeholder="Doku durchsuchen (z. B. textcat_multilabel)"
+            placeholder="Search the docs (e.g. textcat_multilabel)"
             value={docQuery}
             onChange={(event) => setDocQuery(event.target.value)}
-            aria-label="Docs-Suche"
+            aria-label="Docs search"
           />
           <button className="button button-ghost" disabled={!mirrorVersions.length || !docQuery.trim()} onClick={() => void searchDocs()}>
-            Suchen
+            Search
           </button>
         </div>
         {docHits.map((hit, index) => (

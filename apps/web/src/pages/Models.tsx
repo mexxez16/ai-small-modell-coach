@@ -45,7 +45,7 @@ export default function ModelsPage() {
       await api.createModel(newName.trim(), newPath.trim(), newKind);
       setNewName("");
       setNewPath("");
-      setNotice(`Modell "${newName.trim()}" registriert.`);
+      setNotice(`Model "${newName.trim()}" registered.`);
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -55,7 +55,7 @@ export default function ModelsPage() {
   const removeModel = async (id: string) => {
     try {
       await api.deleteModel(id);
-      setNotice("Modell entfernt.");
+      setNotice("Model removed.");
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -82,33 +82,33 @@ export default function ModelsPage() {
   }, [entries, search, kindFilter]);
 
   return (
-    <div>
+    <div className="page-stack">
       <div className="page-header">
         <h1>Models</h1>
         <p>
-          spaCy-Pipelines, die für Finetuning bereitstehen: registrierte
-          Modelle (Pfad oder Hub-Name) plus feingetunte Ergebnisse aus Runs.
+          spaCy pipelines ready for fine-tuning: registered models (path or
+          hub name) plus finetuned results from runs.
         </p>
       </div>
 
-      {error && <div className="empty-state">{error}</div>}
-      {notice && <div className="stat-label">{notice}</div>}
+      {error && <div className="form-error">{error}</div>}
+      {notice && <div className="form-notice">{notice}</div>}
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <h3 style={{ marginTop: 0 }}>
-          Modell registrieren <HelpBubble helpId="models.register" />
+      <div className="card">
+        <h3 className="card-title">
+          Register a model <HelpBubble helpId="models.register" />
         </h3>
         <div className="field-row" style={{ flexWrap: "wrap", gap: 8 }}>
           <input
             className="text-input"
-            placeholder="Anzeigename, z.B. english-small"
+            placeholder="Display name, e.g. english-small"
             value={newName}
             onChange={(e) => setNewName(e.target.value)}
             style={{ width: 200 }}
           />
           <input
             className="text-input"
-            placeholder="Pfad oder Modname (z.B. en_core_web_sm) "
+            placeholder="Path or model name (e.g. en_core_web_sm)"
             value={newPath}
             onChange={(e) => setNewPath(e.target.value)}
             style={{ width: 280, fontFamily: "var(--font-mono)" }}
@@ -117,21 +117,21 @@ export default function ModelsPage() {
             className="select"
             value={newKind}
             onChange={(e) => setNewKind(e.target.value)}
-            aria-label="Modelltyp"
+            aria-label="Model type"
           >
-            <option value="local">Lokal (Pfad)</option>
-            <option value="shipped">Installiert (spaCy Hub)</option>
-            <option value="finetuned">Feingetunt</option>
+            <option value="local">Local (path)</option>
+            <option value="shipped">Installed (spaCy Hub)</option>
+            <option value="finetuned">Finetuned</option>
           </select>
-          <button className="button" onClick={() => setBrowsing(true)} title="Pfad im Dateisystem wählen">
-            Durchsuchen…
+          <button className="button" onClick={() => setBrowsing(true)} title="Pick a path in the file system">
+            Browse…
           </button>
           <button
             className="button button-primary"
             disabled={!newName.trim() || !newPath.trim()}
             onClick={() => void addModel()}
           >
-            Hinzufügen
+            Add
           </button>
           <FsBrowser
             open={browsing}
@@ -144,16 +144,16 @@ export default function ModelsPage() {
           />
         </div>
         <p className="stat-label" style={{ marginTop: 8 }}>
-          Modellordner öffnen: Der Pfad steht in der Tabelle unten — kopiere ihn
-          und öffne ihn im Dateimanager. Aus dem Browser heraus ist kein
-          Direktöffnen möglich (Sicherheitsmodell).
+          Open the model folder: the path is listed in the table below — copy
+          it and open it in your file manager. Browsers cannot open folders
+          directly (security model).
         </p>
       </div>
 
-      <div className="field-row" style={{ flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
+      <div className="field-row" style={{ flexWrap: "wrap", gap: 8 }}>
         <input
           className="text-input"
-          placeholder="Name oder Pfad filtern…"
+          placeholder="Filter by name or path…"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           style={{ width: 220 }}
@@ -162,59 +162,61 @@ export default function ModelsPage() {
           className="select"
           value={kindFilter}
           onChange={(e) => setKindFilter(e.target.value)}
-          aria-label="Typ-Filter"
+          aria-label="Type filter"
         >
-          <option value="">Typ: alle</option>
-          <option value="local">Lokal</option>
-          <option value="shipped">Installiert</option>
-          <option value="finetuned">Feingetunt</option>
+          <option value="">Type: all</option>
+          <option value="local">Local</option>
+          <option value="shipped">Installed</option>
+          <option value="finetuned">Finetuned</option>
         </select>
       </div>
 
-      <table className="table">
-        <thead>
-          <tr>
-            <th>Name</th>
-            <th>Typ</th>
-            <th>Pfad</th>
-            <th>Quelle (Run)</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          {visible.map((model) => (
-            <tr key={model.id}>
-              <td style={{ fontWeight: 600 }}>{model.name}</td>
-              <td>
-                <span className="badge badge-neutral">{model.kind}</span>
-              </td>
-              <td
-                style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}
-                title="Kopieren: Klick"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(model.path);
-                  setNotice("Pfad kopiert.");
-                }}
-              >
-                {model.path}
-              </td>
-              <td style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
-                {model.run_id ? `${model.run_id.slice(0, 8)}…` : "—"}
-              </td>
-              <td>
-                <button className="button button-ghost" onClick={() => void removeModel(model.id)}>
-                  Entfernen
-                </button>
-              </td>
-            </tr>
-          ))}
-          {visible.length === 0 && (
+      <div className="card">
+        <table className="table">
+          <thead>
             <tr>
-              <td colSpan={5}>Keine Modelle registriert.</td>
+              <th>Name</th>
+              <th>Type</th>
+              <th>Path</th>
+              <th>Source (run)</th>
+              <th></th>
             </tr>
-          )}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {visible.map((model) => (
+              <tr key={model.id}>
+                <td style={{ fontWeight: 600 }}>{model.name}</td>
+                <td>
+                  <span className="badge badge-neutral">{model.kind}</span>
+                </td>
+                <td
+                  className="cell-mono is-clickable"
+                  title="Click to copy"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(model.path);
+                    setNotice("Path copied.");
+                  }}
+                >
+                  {model.path}
+                </td>
+                <td className="cell-mono">
+                  {model.run_id ? `${model.run_id.slice(0, 8)}…` : "—"}
+                </td>
+                <td>
+                  <button className="button button-ghost" onClick={() => void removeModel(model.id)}>
+                    Remove
+                  </button>
+                </td>
+              </tr>
+            ))}
+            {visible.length === 0 && (
+              <tr>
+                <td colSpan={5}>No models registered.</td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

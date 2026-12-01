@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { api, Provider, RenderWorker } from "../api/client";
+import { shortDate, statusBadge } from "../format";
 
 const PROVIDER_PRESETS: Array<{ label: string; kind: Provider["kind"]; base_url: string; model: string }> = [
   { label: "Mistral API", kind: "openai_compatible", base_url: "https://api.mistral.ai/v1", model: "mistral-small-latest" },
@@ -53,8 +54,8 @@ function ProviderForm({
   };
 
   return (
-    <div className="card" style={{ marginBottom: 16 }}>
-      <h3 style={{ marginTop: 0 }}>{form.id ? "Edit provider" : "Add provider"}</h3>
+    <div className="card">
+      <h3 className="card-title">{form.id ? "Edit provider" : "Add provider"}</h3>
       <div className="field-row">
         <select
           className="select"
@@ -222,7 +223,7 @@ export default function Settings() {
   };
 
   return (
-    <div>
+    <div className="page-stack">
       <div className="page-header">
         <h1>Settings</h1>
         <p>
@@ -231,10 +232,10 @@ export default function Settings() {
         </p>
       </div>
 
-      {error && <div className="empty-state">{error}</div>}
+      {error && <div className="form-error">{error}</div>}
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <h3 style={{ marginTop: 0 }}>Chat providers</h3>
+      <div className="card">
+        <h3 className="card-title">Chat providers</h3>
         <p className="stat-label">
           Any OpenAI-compatible endpoint works: Mistral API, Ollama, LM Studio,
           llama.cpp server, vLLM. Keys are stored server-side and only ever sent
@@ -270,7 +271,7 @@ export default function Settings() {
                 <td>
                   <span className="badge badge-neutral">{provider.kind}</span>
                 </td>
-                <td style={{ fontFamily: "var(--font-mono)", fontSize: "var(--text-xs)" }}>
+                <td className="cell-mono">
                   {provider.kind === "vibe"
                     ? "vibe CLI (workspace PTY)"
                     : `${provider.base_url ?? ""} · ${provider.model ?? "?"}`}
@@ -325,53 +326,53 @@ export default function Settings() {
         </table>
       </div>
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <h3 style={{ marginTop: 0 }}>Mistral Vibe: Standard-Modell</h3>
+      <div className="card">
+        <h3 className="card-title">Mistral Vibe: default model</h3>
         <p className="stat-label">
-          Das Mistral Vibe CLI wählt sein Modell über den Eintrag{" "}
-          <code>active_model</code> in seiner eigenen Konfigurationsdatei
-          {vibePath ? <span> (<code>{vibePath}</code>)</span> : null}. Hier kannst
-          du dieses Modell lesen und überschreiben — es gilt dann für Chat und
-          Headless-Aufrufe des Vibe-Agenten (z.&#8202;B. <code>vibe -p …</code>).
-          Die CLI selbst besitzt keinen <code>--model</code>-Schalter, daher
-          schreibt der Coach direkt in die Konfiguration.
+          The Mistral Vibe CLI picks its model via the{" "}
+          <code>active_model</code> entry in its own configuration file
+          {vibePath ? <span> (<code>{vibePath}</code>)</span> : null}. Here you can
+          read and overwrite that model — it then applies to chat and headless
+          calls of the Vibe agent (e.g. <code>vibe -p …</code>). The CLI itself
+          has no <code>--model</code> switch, so the Coach writes directly into
+          the configuration.
         </p>
         <div className="field-row">
           <input
             className="text-input"
             style={{ flex: 1, fontFamily: "var(--font-mono)", minWidth: 300 }}
-            placeholder="z. B. mistral-small-latest"
+            placeholder="e.g. mistral-small-latest"
             value={vibeModel}
             onChange={(event) => {
               setVibeModel(event.target.value);
               setVibeStatus(null);
             }}
-            aria-label="Mistral Vibe Modell"
+            aria-label="Mistral Vibe model"
           />
           <button
             className="button button-primary"
             disabled={!vibeModel.trim()}
             onClick={() => void saveVibeModel()}
           >
-            Übernehmen
+            Apply
           </button>
           <button className="button button-ghost" onClick={() => void refresh()}>
-            Neu laden
+            Reload
           </button>
         </div>
         {vibeStatus && <p className="stat-label">{vibeStatus}</p>}
       </div>
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <h3 style={{ marginTop: 0 }}>Visualisierung: spaCy Render-Dienste</h3>
+      <div className="card">
+        <h3 className="card-title">Visualization: spaCy render services</h3>
         <p className="stat-label">
-          Ein Render-Dienst ist ein lokaler Python-Prozess, der ein spaCy-Modell lädt und
-          Dokumente als displaCy-Grafik (Entitäten, Dependency-Bäume, Spans) zeichnet.
-          Er wird von der Seite „Visualize“ und dem Export „.spacy“ benutzt. Man startet
-          ihn mit einem Modellpfad (installierter spaCy-Pipeline, z.B. einem Paket oder
-          einem trainierten Pipeline-Ordner) — ein Klick auf „Dienst starten“.
-          Mehrere Modelle können parallel laufen; beendet man den Server,
-          enden auch die Dienste.
+          A render service is a local Python process that loads a spaCy model
+          and draws documents as displaCy graphics (entities, dependency
+          trees, spans). It is used by the “Visualize” page and the “.spacy”
+          export. Start it with a model path (installed spaCy pipeline, e.g. a
+          package or a trained pipeline folder) — one click on “Start
+          service”. Several models can run in parallel; when the server
+          stops, the services end too.
         </p>
         <div className="field-row">
           <input
@@ -379,11 +380,11 @@ export default function Settings() {
             style={{ minWidth: 280, fontFamily: "var(--font-mono)" }}
             value={modelPath}
             onChange={(event) => setModelPath(event.target.value)}
-            placeholder="en_core_web_sm oder /pfad/zum/pipeline-ordner"
-            aria-label="spaCy-Modellpfad"
+            placeholder="en_core_web_sm or /path/to/pipeline-folder"
+            aria-label="spaCy model path"
           />
           <button className="button button-primary" onClick={() => void spawnWorker()}>
-            Dienst starten
+            Start service
           </button>
         </div>
         <div className="field-row">
@@ -415,12 +416,12 @@ export default function Settings() {
           <tbody>
             {workers.map((worker) => (
               <tr key={worker.id}>
-                <td style={{ fontFamily: "var(--font-mono)" }}>{worker.model_path}</td>
+                <td className="cell-mono">{worker.model_path}</td>
                 <td>
-                  <span className="badge badge-neutral">{worker.status}</span>
+                  <span className={statusBadge(worker.status)}>{worker.status}</span>
                 </td>
-                <td>{worker.pid ?? "—"}</td>
-                <td>{new Date(worker.started_at).toLocaleString()}</td>
+                <td className="num">{worker.pid ?? "—"}</td>
+                <td>{shortDate(worker.started_at)}</td>
               </tr>
             ))}
             {workers.length === 0 && (
@@ -433,7 +434,7 @@ export default function Settings() {
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>Workspace &amp; appearance</h3>
+        <h3 className="card-title">Workspace &amp; appearance</h3>
         <p className="stat-label">
           The embedded Vibe agent and terminal are always scoped to the
           workspace directory coach-api was started with (override with

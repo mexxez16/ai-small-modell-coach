@@ -72,12 +72,12 @@ export default function FsBrowser({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="field-row" style={{ gap: 8, alignItems: "center" }}>
-          <b>Pfad wählen</b>
+          <b>Choose a path</b>
           <code style={{ fontFamily: "var(--font-mono)", fontSize: 12, flex: 1, overflow: "hidden", textOverflow: "ellipsis" }}>
             {path}
           </code>
           <button className="button" disabled={!parent} onClick={() => parent && load(parent)}>
-            ↑ übergeordnet
+            ↑ up one level
           </button>
         </div>
         {error && <div className="empty-state">{error}</div>}
@@ -104,14 +104,14 @@ export default function FsBrowser({
                       }}
                       disabled={pick === "dir" && !e.dir}
                     >
-                      Auswählen
+                      Select
                     </button>
                   </td>
                 </tr>
               ))}
               {entries.length === 0 && !error && (
                 <tr>
-                  <td>(leeres Verzeichnis)</td>
+                  <td>(empty directory)</td>
                 </tr>
               )}
             </tbody>
@@ -119,7 +119,7 @@ export default function FsBrowser({
         </div>
         <div className="field-row" style={{ justifyContent: "flex-end", marginTop: 8 }}>
           <button className="button" onClick={onClose}>
-            Abbrechen
+            Cancel
           </button>
           <button
             className="button button-primary"
@@ -128,7 +128,7 @@ export default function FsBrowser({
               onClose();
             }}
           >
-            Diesen Ordner wählen
+            Choose this folder
           </button>
         </div>
       </div>

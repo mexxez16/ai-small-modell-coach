@@ -5,6 +5,7 @@
 mod api_error;
 
 
+mod pipeline_config;
 mod providers;
 
 mod pty;
@@ -80,6 +81,7 @@ use utoipa::OpenApi;
         routes::api::create_source,
         routes::api::list_sources,
         routes::api::get_source,
+        routes::api::get_source_content,
         routes::api::delete_source,
         routes::api::chunk_source,
         routes::api::annotate_items,
@@ -102,6 +104,7 @@ use utoipa::OpenApi;
         routes::dataruns::update_data_run,
         routes::dataruns::delete_data_run,
         routes::dataruns::execute_data_run,
+        routes::dataruns::create_export_bundle,
         routes::api::fs_list,
         routes::api::export_config_cfg,
         routes::dataruns::get_export_artifact,
@@ -281,6 +284,7 @@ fn build_router(state: AppState) -> Router {
             "/api/sources/{id}",
             get(routes::api::get_source).delete(routes::api::delete_source),
         )
+        .route("/api/sources/{id}/content", get(routes::api::get_source_content))
         .route("/api/sources/{id}/chunks", post(routes::api::chunk_source))
         .route("/api/annotations", post(routes::api::annotate_items))
         .route("/api/datasets/{id}/export", get(routes::api::export_dataset))
@@ -319,7 +323,23 @@ fn build_router(state: AppState) -> Router {
         .route("/api/datasets/{id}/export/{head}", get(routes::dataruns::get_export_artifact))
         .route("/api/datasets/{id}/export/{head}/path", get(routes::dataruns::get_export_artifact_path))
         .route("/api/data-runs/{id}/log-file", get(routes::dataruns::get_run_log_file))
+        .route("/api/data-runs/{id}/export-bundle", post(routes::dataruns::create_export_bundle))
         .route("/api/system/reveal", post(routes::dataruns::reveal_path))
+        .route(
+            "/api/imports/{source_id}/mapping",
+            get(routes::import_mapping::get_mapping).put(routes::import_mapping::put_mapping),
+        )
+        .route("/api/imports/{source_id}/suggest", get(routes::import_mapping::suggest_mapping))
+        .route("/api/imports/{source_id}/suggest-labels", post(routes::import_mapping::suggest_labels))
+        .route("/api/sources/{source_id}/check-vocabulary", post(routes::import_mapping::check_vocabulary))
+        .route("/api/imports/{source_id}/map-labels", post(routes::import_mapping::map_labels))
+        .route("/api/sources/convert", post(routes::import_mapping::convert_source_file))
+        .route(
+            "/api/prompts",
+            get(routes::prompts::list_prompts).post(routes::prompts::save_prompt),
+        )
+        .route("/api/prompts/{id}", delete(routes::prompts::delete_prompt))
+        .route("/api/spacy-schemas", get(routes::target_schema::spacy_schemas))
         .route("/api/datasets/{id}/config-cfg", get(routes::api::export_config_cfg))
         .route("/api/fs/list", get(routes::api::fs_list))
         .route("/api/config/{step}", get(routes::api::get_step_config).put(routes::api::put_step_config))

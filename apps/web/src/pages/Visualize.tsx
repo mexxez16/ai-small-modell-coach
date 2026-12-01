@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
 import { api, RenderWorker, Run, Visualization } from "../api/client";
+import { shortDate } from "../format";
 
 const STYLES = ["ent", "dep", "span"] as const;
 type Style = (typeof STYLES)[number];
@@ -164,7 +165,7 @@ export default function Visualize() {
   };
 
   return (
-    <div>
+    <div className="page-stack">
       <div className="page-header">
         <h1>Visualize</h1>
         <p>
@@ -219,7 +220,7 @@ export default function Visualize() {
             checked={compact}
             onChange={(event) => setCompact(event.target.checked)}
           />
-          compact
+          Compact
         </label>
         <input
           className="text-input"
@@ -269,19 +270,11 @@ export default function Visualize() {
         aria-label="Text to visualize"
       />
 
-      {error && (
-        <div className="empty-state" style={{ marginTop: 16 }}>
-          {error}
-        </div>
-      )}
-      {notice && (
-        <div className="stat-label" style={{ marginTop: 12 }}>
-          {notice}
-        </div>
-      )}
+      {error && <div className="form-error">{error}</div>}
+      {notice && <div className="form-notice">{notice}</div>}
 
       {markup && (
-        <div className="card" style={{ marginTop: 16 }}>
+        <div className="card">
           <div className="viz-preview" dangerouslySetInnerHTML={{ __html: markup }} />
           {meta && (
             <p className="stat-label" style={{ marginTop: 8 }}>
@@ -317,8 +310,8 @@ export default function Visualize() {
       )}
 
       {history.length > 0 && (
-        <div className="card" style={{ marginTop: 16 }}>
-          <h3>Recent visualizations</h3>
+        <div className="card">
+          <h3 className="card-title">Recent visualizations</h3>
           <table className="table">
             <thead>
               <tr>
@@ -331,12 +324,8 @@ export default function Visualize() {
             </thead>
             <tbody>
               {history.slice(0, 8).map((viz) => (
-                <tr
-                  key={viz.id}
-                  onClick={() => loadFromHistory(viz)}
-                  style={{ cursor: "pointer" }}
-                >
-                  <td>{new Date(viz.created_at).toLocaleString()}</td>
+                <tr key={viz.id} className="is-row-link" onClick={() => loadFromHistory(viz)}>
+                  <td>{shortDate(viz.created_at)}</td>
                   <td>{viz.worker_model}</td>
                   <td>{viz.style}</td>
                   <td>{runs.find((r) => r.id === viz.run_id)?.name ?? "—"}</td>

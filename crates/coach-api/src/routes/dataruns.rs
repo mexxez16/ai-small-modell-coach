@@ -21,6 +21,8 @@ use serde_json::{json, Value};
 
 use crate::api_error::ApiError;
 use crate::state::AppState;
+use regex::Regex;
+use unicode_normalization::UnicodeNormalization;
 
 // --- Sessions CRUD -----------------------------------------------------------
 
@@ -95,6 +97,9 @@ pub struct CreateDataRun {
     pub stages: Vec<Value>,
     #[serde(default)]
     pub dataset_id: Option<String>,
+    /// Run version for export folder naming; 0/missing normalizes to 1.
+    #[serde(default)]
+    pub version: u32,
 }
 
 #[utoipa::path(post, path = "/api/data-runs", request_body = CreateDataRun, responses((status = 200, body = DataRun)))]
@@ -111,6 +116,7 @@ pub async fn create_data_run(
         session_id: body.session_id,
         name: body.name.trim().to_string(),
         status: "draft".into(),
+        version: if body.version == 0 { 1 } else { body.version },
         stages: Value::Array(body.stages),
         dataset_id: body.dataset_id,
         results: json!({}),
@@ -151,6 +157,8 @@ pub struct UpdateDataRun {
     pub session_id: Option<String>,
     #[serde(default)]
     pub stages: Option<Value>,
+    #[serde(default)]
+    pub version: Option<u32>,
 }
 
 #[utoipa::path(put, path = "/api/data-runs/{id}", request_body = UpdateDataRun, responses((status = 200, body = DataRun)))]
@@ -171,6 +179,9 @@ pub async fn update_data_run(
     }
     if let Some(stages) = body.stages {
         run.stages = stages;
+    }
+    if let Some(version) = body.version {
+        run.version = version.max(1);
     }
     run.updated_at = now();
     Ok(Json(state.storage.put_data_run(run)?))
@@ -353,7 +364,7 @@ fn extract_structured_import(content: &str, dataset_id: &str, label_map: &Value)
                     continue;
                 }
                 push(dataset_id, DataItemKind::Pair, label.clone(),
-                     InputFields { subject: Some(subject), predicate: Some(surface.clone()), object: Some(object), text: None },
+                     InputFields { subject: Some(subject), predicate: Some(surface.clone()), object: Some(object), text: None, spans: None, ..Default::default() },
                      src.clone(), &mut items, &mut per_kind, &mut per_label);
             }
         }
@@ -498,6 +509,9 @@ pub async fn execute_data_run(
 
     let mut results = serde_json::Map::new();
     let mut stage_errors = Vec::new();
+    // Items already added by earlier stages of THIS run (used by
+    // stage_chunk with `chunk: false` to avoid duplicate full-doc items).
+    let mut prior_added = 0usize;
     let mut existing_texts = state
         .storage
         .list_data_items(&dataset_id, None)?
@@ -521,7 +535,7 @@ pub async fn execute_data_run(
                 &state, &config, &dataset_id, &mut existing_texts,
             ),
             "chunk" => self::stage_chunk(
-                &state, &config, &dataset_id, &mut existing_texts,
+                &state, &config, &dataset_id, &mut existing_texts, prior_added,
             ),
             "ai_annotate" => self::stage_ai_annotate(
                 &state, &config, &dataset_id,
@@ -531,6 +545,9 @@ pub async fn execute_data_run(
         };
         match outcome {
             Ok(stats) => {
+                if kind == "structured_import" || kind == "ssot_import" {
+                    prior_added += stats.get("added").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                }
                 results.insert(format!("stage_{idx}_{kind}"), stats);
             }
             Err(err) => {
@@ -568,7 +585,18 @@ fn stage_structured_import(
         .ok_or_else(|| CoreError::InvalidQuery("structured_import needs source_id".into()))?;
     let doc = state.storage.get_source_doc(source_id)?;
     let label_map = config.get("label_overrides").cloned().unwrap_or(json!({}));
-    let out = extract_structured_import(&doc.content, dataset_id, &label_map)?;
+    // Generic import path: a field mapping for this source (run-config override
+    // beats the stored per-source mapping) drives arbitrary JSON shapes.
+    let mapping: Option<crate::routes::import_mapping::FieldMapping> = config
+        .get("mapping")
+        .and_then(|m| serde_json::from_value(m.clone()).ok())
+        .or_else(|| crate::routes::import_mapping::load_mapping(state, source_id));
+    let out = if let Some(mapping) = &mapping {
+        let generic = crate::routes::import_mapping::extract_generic(&doc.content, mapping, dataset_id)?;
+        ExtractOutput { items: generic.items, skipped: generic.skipped, stats: generic.stats }
+    } else {
+        extract_structured_import(&doc.content, dataset_id, &label_map)?
+    };
     let mut added = 0usize;
     for item in &out.items {
         let text_key = item
@@ -606,11 +634,117 @@ fn triple_text(item: &DataItem) -> String {
     )
 }
 
+/// Canonical text form: REAL NFC normalization (Unicode Consortium tables),
+/// plus ligature expansions (compatibility chars NFC does NOT decompose),
+/// typographic punctuation to ASCII and zero-width char removal.
+/// s.chars() -> NFC via unicode-normalization.
+fn tidy_unicode(s: &str) -> String {
+    // Multi-char expansions first: NFC keeps compatibility chars (ﬁ etc.)
+    // that we still want canonicalized.
+    let s = s
+        .replace('\u{FB00}', "ff")
+        .replace('\u{FB01}', "fi")
+        .replace('\u{FB02}', "fl")
+        .replace('\u{FB03}', "ffi")
+        .replace('\u{FB04}', "ffl")
+        .replace('\u{2026}', "...");
+    s.chars()
+        .filter(|c| !matches!(c, '\u{200B}'..='\u{200D}' | '\u{FEFF}'))
+        .nfc()
+        .map(|c| match c {
+            '\u{00A0}' | '\u{2007}' | '\u{202F}' => ' ',
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+            _ => c,
+        })
+        .collect()
+}
+
+/// Strip markup: HTML via ammonia (real HTML5 parser — only real tags are
+/// removed, entities decoded; free-standing "<"/">" in text survive), then
+/// Markdown via pulldown-cmark (only Text events are kept, so emphasis/
+/// headings/code markers vanish while intra-word `_`/`*` stay literal).
+fn strip_markup(s: &str) -> String {
+    let html_stripped = {
+        let mut cleaner = ammonia::Builder::new();
+        // No tags survive: text-only output; URLs/attrs irrelevant then.
+        cleaner.tags(std::collections::HashSet::new())
+            .clean(s)
+            .to_string()
+    };
+    let parser = pulldown_cmark::Parser::new(&html_stripped);
+    let mut out = String::with_capacity(html_stripped.len());
+    for event in parser {
+        use pulldown_cmark::Event::*;
+        match event {
+            Text(t) => out.push_str(&t),
+            Code(t) => out.push_str(&t),
+            SoftBreak | HardBreak => out.push(' '),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// PII replacement artifacts — literal, so items stay auditable in exports.
+const PLC_EMAIL: &str = "[email]";
+const PLC_URL: &str = "[url]";
+const PLC_PHONE: &str = "[phone]";
+
+/// Compiled-once PII patterns. Match-based replacement preserves surrounding
+/// punctuation (token borders are NOT eaten, unlike the previous heuristic).
+/// Note: digit runs with separators (incl. ISO dates like 2024-01-15) are
+/// conservatively treated as phones when PII redaction is enabled.
+static RE_URL: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+static RE_EMAIL: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+static RE_PHONE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+
+/// Redact obvious PII: emails, URLs, phone-number-like digit runs.
+fn redact_pii(s: &str) -> String {
+    let url = RE_URL.get_or_init(|| Regex::new(r"https?://[^\s<>]+").unwrap());
+    let email = RE_EMAIL.get_or_init(|| {
+        Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\b").unwrap()
+    });
+    let phone = RE_PHONE.get_or_init(|| Regex::new(r"\b\+?\(?\d[\d\-./ ]{4,}\d\b").unwrap());
+    let s = url.replace_all(s, PLC_URL);
+    let s = email.replace_all(&s, PLC_EMAIL);
+    let s = phone.replace_all(&s, PLC_PHONE);
+    s.into_owned()
+}
+
+/// Collapse whitespace runs: tabs/CR -> space, 2+ spaces -> 1, 3+ newlines -> 2.
+fn collapse_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    let mut nl = 0usize;
+    for c in s.chars() {
+        if c == '\n' {
+            nl += 1;
+            space = false;
+            if nl <= 2 {
+                out.push('\n');
+            }
+        } else if c.is_whitespace() {
+            if !space {
+                out.push(' ');
+            }
+            space = true;
+        } else {
+            out.push(c);
+            space = false;
+            nl = 0;
+        }
+    }
+    out
+}
+
 fn stage_chunk(
     state: &crate::state::AppState,
     config: &Value,
     dataset_id: &str,
     existing_texts: &mut std::collections::HashSet<String>,
+    prior_items: usize,
 ) -> Result<Value, CoreError> {
     let source_id = config
         .get("source_id")
@@ -626,10 +760,66 @@ fn stage_chunk(
         .map(kebab)
         .unwrap_or_else(|| "imported-chunk".into());
 
-    let chunks = chunk_text(&doc.content, strategy, max_chars, overlap);
+    // Pre-Processing flags (all optional; see "2 · Pre-Processing" card):
+    // transforms run on the full text BEFORE chunking, gates (length/lang)
+    // run on every produced item. `chunk=false` imports the whole (already
+    // transformed) document as a single item.
+    let do_chunk = config.get("chunk").and_then(|v| v.as_bool()).unwrap_or(true);
+    let pp_ws = config.get("normalize_whitespace").and_then(|v| v.as_bool()).unwrap_or(false);
+    let pp_unicode = config.get("normalize_unicode").and_then(|v| v.as_bool()).unwrap_or(false);
+    let pp_strip = config.get("strip_markup").and_then(|v| v.as_bool()).unwrap_or(false);
+    let pp_lower = config.get("lowercase").and_then(|v| v.as_bool()).unwrap_or(false);
+    let pp_pii = config.get("redact_pii").and_then(|v| v.as_bool()).unwrap_or(false);
+    let pp_dedup = config.get("dedup").and_then(|v| v.as_bool()).unwrap_or(false);
+    let pp_min = config.get("min_len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let pp_max = config.get("max_len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+
+    // With chunking off, the whole (transformed) document becomes ONE item —
+    // but only when no earlier stage of this run already imported the source
+    // (otherwise the doc would land twice in the dataset).
+    if !do_chunk && prior_items > 0 {
+        return Ok(json!({
+            "added": 0, "skipped": 0, "chunking": false,
+            "note": "source already imported by a previous stage; skipped"
+        }));
+    }
+
+    let mut text = doc.content.clone();
+    if pp_strip {
+        text = strip_markup(&text);
+    }
+    if pp_unicode {
+        text = tidy_unicode(&text);
+    }
+    if pp_pii {
+        text = redact_pii(&text);
+    }
+    if pp_ws {
+        text = collapse_ws(&text);
+    }
+    if pp_lower {
+        text = text.to_lowercase();
+    }
+
+    let chunks = if do_chunk {
+        chunk_text(&text, strategy, max_chars, overlap)
+    } else {
+        vec![text.trim().to_string()]
+    };
+
     let mut added = 0usize;
+    let mut skipped = 0usize;
     for (idx, chunk) in chunks.into_iter().enumerate() {
-        if existing_texts.contains(&chunk) {
+        if !chunk.is_empty() && pp_min > 0 && chunk.chars().count() < pp_min {
+            skipped += 1;
+            continue;
+        }
+        if pp_max > 0 && chunk.chars().count() > pp_max {
+            skipped += 1;
+            continue;
+        }
+        if pp_dedup && existing_texts.contains(&chunk) {
+            skipped += 1;
             continue;
         }
         existing_texts.insert(chunk.clone());
@@ -649,7 +839,15 @@ fn stage_chunk(
         state.storage.put_data_item(item)?;
         added += 1;
     }
-    Ok(json!({"added": added, "strategy": strategy, "max_chars": max_chars, "overlap": overlap}))
+    Ok(json!({
+        "added": added, "strategy": strategy, "max_chars": max_chars,
+        "overlap": overlap, "skipped": skipped, "chunking": do_chunk,
+        "preprocessing": {
+            "whitespace": pp_ws, "unicode": pp_unicode, "strip_markup": pp_strip,
+            "lowercase": pp_lower, "redact_pii": pp_pii, "dedup": pp_dedup,
+            "min_len": pp_min, "max_len": pp_max,
+        }
+    }))
 }
 
 async fn stage_ai_annotate(
@@ -692,17 +890,56 @@ async fn stage_ai_annotate(
         String::new()
     } else {
         format!(
-            "Beispiel-Typen im Fokus: {}.\n",
+            "Example types in focus: {}.\n",
             kinds.join(", ")
         )
     };
     let base_instruction = config.get("instruction").and_then(|v| v.as_str()).unwrap_or("");
+    // Inject the mapped source-field names into the prompt template: the
+    // user's instruction can reference {text_field} / {label_field} and the
+    // placeholders render as the actual field names chosen in step 1.
+    let base_instruction = match crate::routes::import_mapping::load_mapping(
+        state,
+        config
+            .get("source_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default(),
+    ) {
+        Some(m) if !m.text.is_empty() => base_instruction
+            .replace("{text_field}", &m.text)
+            .replace("{label_field}", m.label.as_deref().unwrap_or("")),
+        _ => base_instruction.to_string(),
+    };
+    // Prompt + Beispiele aus der Label-Strategie (Karte 4): konkrete
+    // Beispiele des Users erreichen damit die Annotation-Stage 4 — vorher
+    // blieb dieses Feld nur im Suggestions-Call hängen.
+    let analysis_prompt = config
+        .get(crate::routes::LABEL_ANALYSIS_PROMPT_KEY)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let base_instruction = if analysis_prompt.is_empty() {
+        base_instruction
+    } else {
+        format!(
+            "{base_instruction}\n\nLabel analysis prompt and examples from the labeling step:\n{analysis_prompt}"
+        )
+    };
     let payload = json!({
         "provider_id": config.get("provider_id").and_then(|v| v.as_str()).unwrap_or(""),
         "item_ids": candidates.iter().map(|i| i.id.clone()).collect::<Vec<_>>(),
         "instruction": format!("{kinds_hint}{base_instruction}"),
         "labels": config.get("labels").and_then(|v| v.as_array()).map(|a| a.clone()).unwrap_or_default(),
+        // multi_label flows from the run config (target schema), so the
+        // annotate stage validates/prompts accordingly.
+        "multi_label": config.get("multi_label").and_then(|v| v.as_bool()).unwrap_or(false),
+        // Deterministischer Vokabular-Check — vom User abschaltbar (Karte 4).
+        "strict_labels": config.get("strict_labels").and_then(|v| v.as_bool()).unwrap_or(true),
         "model": config.get("model").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        // Rendered into the default instruction template's frontmatter.
+        "run_id": config.get("run_id").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        "target_component": config.get("target_component").and_then(|v| v.as_str()).map(|s| s.to_string()),
     });
     let state = state.clone();
     let response = crate::routes::api::annotate_items_blocking(state, payload).await?;
@@ -715,21 +952,40 @@ fn stage_export(
     config: &Value,
     dataset_id: &str,
 ) -> Result<Value, CoreError> {
-    // Default heads: type (examples), relation (pairs),
-    // relevance (examples + negatives).
-    let heads = config
-        .get("heads")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_else(|| {
-            vec![
-                json!({"name": "type", "kinds": ["example"]}),
-                json!({"name": "relation", "kinds": ["pair"], "triple_sep": " <SEP> "}),
-                json!({"name": "relevance", "kinds": ["example", "negative"], "labels": {"example": "entity", "negative": "not-an-entity"}}),
-            ]
-        });
+    // Target schema (Variante A: exactly one per run) replaces free-form
+    // heads and drives the artifact record shape; without one the existing
+    // heads/default path stays authoritative (no regress for old runs).
+    let target = crate::routes::target_schema::parse_target(config);
+    let heads = match &target {
+        Some(t) => crate::routes::target_schema::derive_head_specs(t)
+            .as_array()
+            .cloned()
+            .unwrap_or_default(),
+        None => config
+            .get("heads")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_else(|| {
+                vec![
+                    json!({"name": "type", "kinds": ["example"]}),
+                    json!({"name": "relation", "kinds": ["pair"], "triple_sep": " <SEP> "}),
+                    json!({"name": "relevance", "kinds": ["example", "negative"], "labels": {"example": "entity", "negative": "not-an-entity"}}),
+                ]
+            }),
+    };
 
     let items = state.storage.list_data_items(dataset_id, None)?;
+    // Dataset label vocabulary — needed by textcat multi_label (full cats).
+    let all_labels: Vec<String> = {
+        let mut labs: Vec<String> = items
+            .iter()
+            .map(|i| i.label.clone())
+            .filter(|l| !l.is_empty())
+            .collect();
+        labs.sort();
+        labs.dedup();
+        labs
+    };
     let mut artifacts = Vec::new();
     for head in heads {
         let name = head.get("name").and_then(|v| v.as_str()).unwrap_or("head").to_string();
@@ -752,7 +1008,7 @@ fn stage_export(
                 .and_then(|v| v.as_str())
                 .map(kebab)
                 .unwrap_or(item.label.clone());
-            let line = if item_kind == "pair" {
+            let mut line = if item_kind == "pair" {
                 let sep_text = format!(
                     "{}{sep}{}{sep}{}",
                     item.input_fields.subject.as_deref().unwrap_or(""),
@@ -776,8 +1032,37 @@ fn stage_export(
                     "source": item.source,
                 })
             };
+            // Passthrough fields (stored as a JSON object in notes) join the
+            // record before the transforms — token-level exports read their
+            // annotations (tags/morphs/…) from here.
+            if let Some(notes) = &item.notes {
+                if let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(notes) {
+                    if let Some(obj) = line.as_object_mut() {
+                        for (k, v) in fields {
+                            obj.entry(k).or_insert(v);
+                        }
+                    }
+                }
+            }
+            // Span annotations ride along BEFORE the transform — spancat/ner
+            // read them from the record. Multi-label positives ride along the
+            // same way (textcat multi_label reads "labels").
+            if let Some(obj) = line.as_object_mut() {
+                if !item.input_fields.labels.is_empty() {
+                    obj.insert("labels".into(), json!(item.input_fields.labels));
+                }
+                if let Some(spans) = &item.input_fields.spans {
+                    obj.insert("spans".into(), spans.clone());
+                }
+            }
+            let line = match &target {
+                Some(t) => crate::routes::target_schema::transform_record(t, &line, &all_labels),
+                None => Some(line),
+            };
+            let Some(line) = line else { continue; };
             lines.push(line.to_string());
         }
+
         // Persist the artifact so the UI can open/download it per head
         // (`GET /api/datasets/{id}/export/{head}`). Empty heads are skipped.
         let artifact_path = export_artifact_path(dataset_id, &name);
@@ -852,15 +1137,9 @@ pub async fn get_export_artifact_path(
     Ok(Json(json!({ "path": path.display().to_string(), "exists": path.exists() })))
 }
 
-/// Write the run's stage results to a text log file and return its absolute
-/// path (`GET /api/data-runs/{id}/log-file`). Refreshed on every call so the
-/// file mirrors the stored run results.
-#[utoipa::path(get, path = "/api/data-runs/{id}/log-file")]
-pub async fn get_run_log_file(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<Value>, ApiError> {
-    let run = state.storage.get_data_run(&id)?;
+/// Compose the run's log text from the stored stage results (shared by the
+/// log-file endpoint and the export bundle's logs/ folder).
+fn compose_run_log(run: &DataRun) -> String {
     let mut text = String::new();
     text.push_str(&format!("Run {} — {}\n", run.id, run.name));
     text.push_str(&format!("Status: {}\n\n", run.status));
@@ -887,6 +1166,19 @@ pub async fn get_run_log_file(
         }
         other => text.push_str(&format!("{}\n", other)),
     }
+    text
+}
+
+/// Write the run's stage results to a text log file and return its absolute
+/// path (`GET /api/data-runs/{id}/log-file`). Refreshed on every call so the
+/// file mirrors the stored run results.
+#[utoipa::path(get, path = "/api/data-runs/{id}/log-file")]
+pub async fn get_run_log_file(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state.storage.get_data_run(&id)?;
+    let text = compose_run_log(&run);
     let dir = crate::state::resolve_data_dir().join("logs");
     std::fs::create_dir_all(&dir).map_err(CoreError::Io)?;
     let file = dir.join(format!("datarun-{id}.log"));
@@ -905,6 +1197,463 @@ fn serde_flat(value: &Value) -> String {
             .join(" "),
         other => other.to_string(),
     }
+}
+
+// --- Export bundle -----------------------------------------------------------
+
+/// Export category folder derived from the run's target schema (`export`
+/// stage, `target_schema.component`) — the training goal decides the theme,
+/// not the item kinds. Known components get thematic names; anything else
+/// maps to the component id itself (transparent on disk).
+fn category_from_target(run: &DataRun) -> Option<String> {
+    let export_stage = run.stages.as_array()?.iter().find(|s| {
+        s.get("kind").and_then(|k| k.as_str()) == Some("export")
+    })?;
+    let config = export_stage.get("config")?;
+    let target = crate::routes::target_schema::parse_target(config)?;
+    Some(match target.component.as_str() {
+        "textcat" => "text_classification".to_string(),
+        "ner" => "named_entity_recognition".to_string(),
+        "dependency_parser" => "dependency_parsing".to_string(),
+        "spancat" => "span_categorization".to_string(),
+        other => other.to_string(),
+    })
+}
+
+/// Fallback category derived from the dataset's item kinds (used when the
+/// run has no target schema): pair items train relation extraction,
+/// entity/span kinds train NER, everything else (examples / negatives /
+/// contrastives) trains text classification.
+fn export_category(items: &[DataItem]) -> &'static str {
+    let mut has_pair = false;
+    let mut has_entity = false;
+    for it in items {
+        match &it.kind {
+            DataItemKind::Pair => has_pair = true,
+            DataItemKind::Example | DataItemKind::Negative | DataItemKind::Contrastive => {}
+            DataItemKind::Other(s) => {
+                if s.contains("ent") || s.contains("span") {
+                    has_entity = true;
+                }
+            }
+        }
+    }
+    if has_pair {
+        "relation_extraction"
+    } else if has_entity {
+        "named_entity_recognition"
+    } else {
+        "text_classification"
+    }
+}
+
+/// Next repeat number for `{prefix}_r{n}_{timestamp}` folder names: scan the
+/// parent directory, take the highest seen n, return n + 1.
+fn next_repeat(category_dir: &std::path::Path, prefix: &str) -> usize {
+    let mut max = 0usize;
+    if let Ok(entries) = std::fs::read_dir(category_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(rest) = name.strip_prefix(prefix) else { continue };
+            let Some(r) = rest.strip_prefix("_r") else { continue };
+            let digits: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<usize>() {
+                max = max.max(n);
+            }
+        }
+    }
+    max + 1
+}
+
+/// Same JSONL line shape as `GET /api/datasets/{id}/export` (spaCy-convert
+/// compatible; pair items serialize as subj <SEP> pred <SEP> obj).
+fn bundle_line(item: &DataItem) -> Value {
+    let is_pair = matches!(item.kind, DataItemKind::Pair);
+    let text = if is_pair {
+        triple_text(item)
+    } else {
+        item.input_fields.text.clone().unwrap_or_default()
+    };
+    json!({
+        "text": text,
+        "label": item.label,
+        "type": "textcat",
+        "meta": {
+            "item_id": item.id,
+            "source": item.source,
+            "status": format!("{:?}", item.status).to_lowercase(),
+        }
+    })
+}
+
+/// Export bundle (`POST /api/data-runs/{id}/export-bundle`, body: dev_ratio):
+/// runs the stratified train/dev split (shared helper) and writes a
+/// self-contained export folder:
+/// `data/exports/<category>/<slug>_v<version>_r<repeat>_<timestamp>/`
+/// with `training_files/` (JSONL per split, `.spacy` when the render worker
+/// is reachable), `input_files/` (copies of the run's source docs),
+/// `training_config/config.json` (all stage configs + params + hash),
+/// `logs/` (run log copy) and `README.md`. When the run belongs to a data
+/// session, a session folder (`<session-slug>_<ts>/`) wraps the run folder
+/// plus a session-level `config/`, `logs/` and `README.md`; an existing
+/// session folder is reused instead of re-created. The older flat artifact
+/// layout (`data/exports/{dataset_id}/`) and the download endpoints are
+/// untouched — the bundle is written in addition.
+#[utoipa::path(post, path = "/api/data-runs/{id}/export-bundle", responses((status = 200)))]
+pub async fn create_export_bundle(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let dev_ratio = body
+        .get("dev_ratio")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.2)
+        .clamp(0.0, 0.5) as f64;
+    let seed = body.get("seed").and_then(|v| v.as_u64()).unwrap_or(0x5EED);
+
+    let mut run = state.storage.get_data_run(&id)?;
+    let dataset_id = run
+        .dataset_id
+        .clone()
+        .ok_or(coach_core::CoreError::Conflict(
+            "run has no dataset yet — execute it first".into(),
+        ))?;
+    let dataset = state.storage.get_dataset(&dataset_id)?;
+
+    // 1) Split over the dataset (also records the ConversionJob, same as the
+    //    direct conversions endpoint).
+    let job = crate::routes::api::run_stratified_conversion(
+        state.storage.as_ref(),
+        &dataset_id,
+        dev_ratio,
+        seed,
+    )?;
+
+    // 2) Folder naming (Variante C, category under the session). Standalone run:
+    //      data/exports/<category>/<slug>_v<version>_r<repeat>_<ts>
+    //    Run inside a session:
+    //      data/exports/<session-slug>_<ts>/<category>/<run folder>
+    //      (+ config/, logs/, README.md on the session level; an existing
+    //      session folder is reused). Mixed sessions stay thematic: every
+    //      run sorts under its own target-component category.
+    let items = state.storage.list_data_items(&dataset_id, None)?;
+    let target_component: Option<crate::routes::target_schema::TargetSchema> = run
+        .stages
+        .as_array()
+        .and_then(|st| {
+            st.iter().find(|s| s.get("kind").and_then(|k| k.as_str()) == Some("export"))
+        })
+        .and_then(|s| s.get("config"))
+        .and_then(crate::routes::target_schema::parse_target);
+    let (category, category_source) = if target_component.is_some() {
+        (category_from_target(&run).unwrap_or_default(), "run target schema")
+    } else {
+        (export_category(&items).to_string(), "item kinds (no target schema)")
+    };
+    let slug = kebab(&run.name);
+    let version = run.version.max(1);
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let exports_root = crate::state::resolve_data_dir().join("exports");
+
+    let session = run.session_id.as_ref().map(|sid| {
+        state.storage.get_data_session(sid).ok()
+    }).flatten();
+
+    // Run bundles always sort below a category folder; its parent is the
+    // session folder (session case) or the exports root (standalone).
+    let base_dir = match &session {
+        Some(sess) => {
+            let sess_slug = kebab(&sess.name);
+            // Reuse an existing session folder if the session already has
+            // one; otherwise create a fresh timestamped folder.
+            let existing = std::fs::read_dir(&exports_root)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|e| e.file_name().to_string_lossy().to_string())
+                        .find(|n| n.starts_with(&format!("{sess_slug}_")))
+                })
+                .unwrap_or(None);
+            match existing {
+                Some(name) => exports_root.join(name),
+                None => exports_root.join(format!("{sess_slug}_{ts}")),
+            }
+        }
+        None => exports_root.clone(),
+    };
+    std::fs::create_dir_all(&base_dir).map_err(CoreError::Io)?;
+
+    let category_dir = base_dir.join(&category);
+    std::fs::create_dir_all(&category_dir).map_err(CoreError::Io)?;
+    let prefix = format!("{slug}_v{version}");
+    let repeat = next_repeat(&category_dir, &prefix);
+    let folder_name = format!("{prefix}_r{repeat}_{ts}");
+    let bundle = category_dir.join(&folder_name);
+
+    let training_dir = bundle.join("training_files");
+    let input_dir = bundle.join("input_files");
+    let config_dir = bundle.join("training_config");
+    let logs_dir = bundle.join("logs");
+    for dir in [&training_dir, &input_dir, &config_dir, &logs_dir] {
+        std::fs::create_dir_all(dir).map_err(CoreError::Io)?;
+    }
+
+    // 3) training_files: JSONL per split over exportable items (approved +
+    //    curated, same filter as /export); rejected/raw stay out.
+    let mut train_lines = Vec::new();
+    let mut dev_lines = Vec::new();
+    for item in items.iter().filter(|i| {
+        matches!(i.status, DataItemStatus::Approved | DataItemStatus::Curated)
+    }) {
+        match item.split {
+            DataSplit::Dev => dev_lines.push(bundle_line(item).to_string()),
+            _ => train_lines.push(bundle_line(item).to_string()),
+        }
+    }
+    std::fs::write(training_dir.join("train.jsonl"), train_lines.join("\n")).map_err(CoreError::Io)?;
+    std::fs::write(training_dir.join("dev.jsonl"), dev_lines.join("\n")).map_err(CoreError::Io)?;
+
+    // 4) .spacy DocBins only when the render worker is reachable.
+    let mut docbin_note = "skipped — no render worker reachable (JSONL is spaCy-convert ready)";
+    if let Ok(train_bytes) =
+        crate::routes::api::render_docbin_bytes(&state, &dataset_id, Some(DataSplit::Train)).await
+    {
+        let mut note = "train.spacy (dev.spacy skipped — dev split empty or worker error)";
+        if let Ok(dev_bytes) =
+            crate::routes::api::render_docbin_bytes(&state, &dataset_id, Some(DataSplit::Dev)).await
+        {
+            std::fs::write(training_dir.join("dev.spacy"), dev_bytes).map_err(CoreError::Io)?;
+            note = "train.spacy + dev.spacy";
+        }
+        std::fs::write(training_dir.join("train.spacy"), train_bytes).map_err(CoreError::Io)?;
+        docbin_note = note;
+    }
+
+    // 5) input_files: copies of the run's source docs.
+    let source_ids: Vec<String> = run
+        .stages
+        .as_array()
+        .map(|stages| {
+            stages
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s.get("kind").and_then(|k| k.as_str()),
+                        Some("structured_import") | Some("ssot_import")
+                    )
+                })
+                .filter_map(|s| {
+                    s.get("config")
+                        .and_then(|c| c.get("source_id"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut copied_sources: Vec<String> = Vec::new();
+    let mut skipped_sources: Vec<String> = Vec::new();
+    for sid in &source_ids {
+        match state.storage.get_source_doc(sid) {
+            Ok(doc) => {
+                let safe = kebab(&doc.name);
+                let name = if safe.is_empty() { format!("source-{sid}") } else { safe };
+                std::fs::write(input_dir.join(format!("{name}.txt")), doc.content)
+                    .map_err(CoreError::Io)?;
+                copied_sources.push(format!("{name}.txt"));
+            }
+            Err(_) => skipped_sources.push(sid.clone()),
+        }
+    }
+
+    // 6) training_config/config.json: everything needed to reproduce the run.
+    let config_json = json!({
+        "generated_at": now(),
+        "run": {
+            "id": run.id,
+            "name": run.name,
+            "version": version,
+            "status": run.status,
+            "session_id": run.session_id,
+        },
+        "dataset": { "id": dataset.id, "name": dataset.name },
+        "target": match &target_component {
+            Some(t) => serde_json::json!({
+                "component": t.component,
+                "architecture": t.architecture,
+                "mode": t.mode,
+                "category": category,
+                "category_source": category_source,
+            }),
+            None => serde_json::json!({
+                "component": null,
+                "category": category,
+                "category_source": category_source,
+            }),
+        },
+        "params": { "dev_ratio": dev_ratio, "seed": seed },
+        "conversion": {
+            "pipeline": job.pipeline,
+            "stats": job.stats,
+            "artifacts": job.artifacts,
+        },
+        "stages": run.stages.clone(),
+        "stage_results": run.results.clone(),
+    });
+    std::fs::write(
+        config_dir.join("config.json"),
+        serde_json::to_string_pretty(&config_json).unwrap_or_default(),
+    )
+    .map_err(CoreError::Io)?;
+
+    // 7) README (bundle folder manifest, English per app copy convention).
+    let session_note = run
+        .session_id
+        .as_deref()
+        .unwrap_or("— (run is not part of a session)");
+    let readme = format!(
+        "# Export bundle — {run_name} (v{version}, repeat {repeat})\n\
+         \n\
+         Generated: {ts} (local time). Produced by the Coach-App data pipeline\n\
+         (POST /api/data-runs/{run_id}/export-bundle).\n\
+         \n\
+         ## Contents\n\
+         \n\
+         - `training_files/` — {train_cnt} train + {dev_cnt} dev items as JSONL\n\
+           (spaCy-convert ready). DocBin: {docbin_note}.\n\
+         - `input_files/` — copies of the run's source documents ({copied_cnt} file(s)).\n\
+         - `training_config/config.json` — all stage configs, dev ratio, seed,\n\
+           dataset hash and per-stage results of this run.\n\
+         - `logs/` — the run's execution log.\n\
+         \n\
+         ## Provenance\n\
+         \n\
+         - Run: {run_name} (id `{run_id}`)\n\
+         - Dataset: {ds_name} (id `{ds_id}`)\n\
+         - Session: {session_note}\n\
+         - Target component: {target_component_note}\n\
+         - Category: {category} (from the {category_source})\n\
+         \n\
+         No training is triggered by this bundle — Finetuning consumes these files.\n",
+        run_name = run.name,
+        version = version,
+        repeat = repeat,
+        ts = ts,
+        run_id = run.id,
+        train_cnt = train_lines.len(),
+        dev_cnt = dev_lines.len(),
+        docbin_note = docbin_note,
+        copied_cnt = copied_sources.len(),
+        ds_name = dataset.name,
+        ds_id = dataset.id,
+        category = category,
+        category_source = category_source,
+        target_component_note = target_component
+            .as_ref()
+            .map(|t| format!("{} ({})", t.component, t.architecture))
+            .unwrap_or_else(|| "none — free export".to_string()),
+    );
+    std::fs::write(bundle.join("README.md"), readme).map_err(CoreError::Io)?;
+
+    // 8) Record the bundle path on the run, compose the log, then write the
+    //    log copies (bundle + shared data/logs) so they include the artifact.
+    run.results["export_bundle"] = json!({
+        "folder_path": bundle.display().to_string(),
+        "category": category,
+        "train": train_lines.len(),
+        "dev": dev_lines.len(),
+        "docbin": docbin_note,
+        "created_at": ts,
+    });
+    run.updated_at = now();
+    state.storage.put_data_run(run.clone())?;
+    let log_text = compose_run_log(&run);
+    std::fs::write(logs_dir.join(format!("datarun-{}.log", run.id)), &log_text)
+        .map_err(CoreError::Io)?;
+    // Refresh the shared data/logs copy as well (same content).
+    {
+        let shared_logs = crate::state::resolve_data_dir().join("logs");
+        let _ = std::fs::create_dir_all(&shared_logs);
+        let _ = std::fs::write(shared_logs.join(format!("datarun-{}.log", run.id)), &log_text);
+    }
+
+    // 9) Session level: when the run belongs to a data session, the session
+    //    folder also carries config/, logs/ and README.md (aggregated).
+    if let Some(sess) = &session {
+        let sess_config = base_dir.join("config");
+        let sess_logs = base_dir.join("logs");
+        std::fs::create_dir_all(&sess_config).map_err(CoreError::Io)?;
+        std::fs::create_dir_all(&sess_logs).map_err(CoreError::Io)?;
+        // One config.json per run inside session config/ (name-slugged).
+        let run_cfg_name = if slug.is_empty() { run.id.clone() } else { slug.clone() };
+        std::fs::write(
+            sess_config.join(format!("{run_cfg_name}.config.json")),
+            serde_json::to_string_pretty(&config_json).unwrap_or_default(),
+        )
+        .map_err(CoreError::Io)?;
+        std::fs::write(
+            sess_logs.join(format!("datarun-{}.log", run.id)),
+            &log_text,
+        )
+        .map_err(CoreError::Io)?;
+
+        // Session README: manifest over all runs of the session, grouped
+        // under their target-component category folder (Variante C).
+        let sibling_runs = state.storage.list_data_runs(Some(&sess.id))?;
+        let mut run_list = String::new();
+        for r in &sibling_runs {
+            let bundle_ref = r
+                .results
+                .get("export_bundle")
+                .and_then(|v| v.get("folder_path"))
+                .and_then(|v| v.as_str())
+                .map(|p| format!(" — `{p}`"))
+                .unwrap_or_default();
+            let cat = category_from_target(r)
+                .unwrap_or_else(|| "uncategorized".to_string());
+            run_list.push_str(&format!(
+                "- **{}** (v{}, {}) — category `{cat}`{bundle_ref}\n",
+                r.name,
+                r.version.max(1),
+                r.status
+            ));
+        }
+        let sess_readme = format!(
+            "# Data session — {sess_name}\n\
+             \n\
+             Generated: {ts} (local time). Aggregated export folder for all\n\
+             runs of this session (id `{sess_id}`).\n\
+             \n\
+             ## Structure\n\
+             \n\
+             - one folder per run bundle (see list below), each with\n\
+               `training_files/`, `input_files/`, `training_config/`, `logs/` and README\n\
+             - `config/` — one `*.config.json` per run\n\
+             - `logs/` — one log file per run\n\
+             \n\
+             ## Runs\n\
+             \n\
+             {run_list}\n\
+             No training is triggered here — Finetuning consumes these files.\n",
+            sess_name = sess.name,
+            sess_id = sess.id,
+            ts = ts,
+        );
+        std::fs::write(base_dir.join("README.md"), sess_readme).map_err(CoreError::Io)?;
+    }
+
+    Ok(Json(json!({
+        "folder_path": bundle.display().to_string(),
+        "category": category,
+        "session_folder": session.as_ref().map(|_| base_dir.display().to_string()),
+        "train": train_lines.len(),
+        "dev": dev_lines.len(),
+        "docbin": docbin_note,
+        "sources_copied": copied_sources.len(),
+        "sources_skipped": skipped_sources,
+        "repeat": repeat,
+    })))
 }
 
 #[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
@@ -945,4 +1694,36 @@ pub async fn reveal_path(
     let spawned = std::process::Command::new("xdg-open").arg(&folder).spawn();
     spawned.map_err(|e| CoreError::Io(e))?;
     Ok(Json(json!({ "revealed": resolved.display().to_string() })))
+}
+
+#[cfg(test)]
+mod preprocessing_tests {
+    use super::*;
+
+    #[test]
+    fn snake_case_survives_strip_markup() {
+        assert_eq!(strip_markup("run the snake_case id and *bold* text"), "run the snake_case id and bold text");
+    }
+
+    #[test]
+    fn free_standing_comparison_survives() {
+        assert_eq!(strip_markup("a < b and c > d"), "a < b and c > d");
+    }
+
+    #[test]
+    fn html_tags_and_entities_stripped() {
+        assert_eq!(strip_markup("<p>Hallo &amp; Welt</p>"), "Hallo & Welt");
+    }
+
+    #[test]
+    fn pii_keeps_surrounding_punctuation() {
+        assert_eq!(redact_pii("(Max@Example.COM), https://x.io/a und 030-1234567."),
+                   "([email]), [url] und [phone].");
+    }
+
+    #[test]
+    fn collapse_single_newlines_to_space() {
+        // soft line breaks are preserved; 3+ newlines collapse to a blank line
+        assert_eq!(collapse_ws("eins\nzwei\n\n\ndrei"), "eins\nzwei\n\ndrei");
+    }
 }
