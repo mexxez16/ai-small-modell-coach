@@ -510,6 +510,7 @@ type RunConfig = {
   targetComponent: string;
   targetMode: string;
   targetArchitecture: string;
+  generatedExamples: string;
 };
 
 const DEFAULT_CONFIG: RunConfig = {
@@ -531,6 +532,7 @@ const DEFAULT_CONFIG: RunConfig = {
   providerId: "",
   instruction: "",
   aiLabels: "",
+  generatedExamples: "",
   labelPrompt: "",
   strictLabels: true,
   aiLimit: 0,
@@ -982,6 +984,10 @@ export default function DataRuns() {
   const [userPrompts, setUserPrompts] = useState<Array<{ id: string; name: string; content: string }>>([]);
   const [labelProposals, setLabelProposals] = useState<Array<{ label: string; description?: string }>>([]);
   const [rawProposal, setRawProposal] = useState("");
+  const [renderedSystem, setRenderedSystem] = useState("");
+  const [genEx, setGenEx] = useState<{ raw: string; count: number } | null>(null);
+  const [genExMode, setGenExMode] = useState<"extract" | "generate">("extract");
+  const [genExBusy, setGenExBusy] = useState(false);
   const [labelBusy, setLabelBusy] = useState(false);
   // Deterministischer Vokabular-Check: Ergebnis + Auswahl-Checkboxen.
   const [vocabCheck, setVocabCheck] = useState<VocabCheckResult | null>(null);
@@ -1030,6 +1036,7 @@ export default function DataRuns() {
       const data = await res.json();
       setLabelProposals(Array.isArray(data.labels) ? data.labels : []);
       setRawProposal(typeof data.raw === "string" ? data.raw : "");
+      setRenderedSystem(typeof data.system === "string" ? data.system : "");
       // Seed the label chat with this call as turns 1/2 so further messages
       // continue the same conversation.
       setLabelChatSeed((prev) => ({
@@ -1096,7 +1103,7 @@ export default function DataRuns() {
     let next = [...current, ...add];
     // LLM/manual mapping: proposed -> file label (or null = drop)
     for (const [proposed, target] of Object.entries(vocabApply.mapping)) {
-      if (target) next = next.map((l) => (l === proposed ? target : l));
+      if (target && !target.startsWith("new:")) next = next.map((l) => (l === proposed ? target : l));
     }
     next = next.filter(
       (l) => !vocabApply.dropUnknown[l] && vocabApply.mapping[l] !== null,
@@ -1108,7 +1115,7 @@ export default function DataRuns() {
     );
     proposals = proposals.map((p) => {
       const t = vocabApply.mapping[p.label];
-      return t ? { ...p, label: t } : p;
+      return t && !t.startsWith("new:") ? { ...p, label: t } : p;
     });
     const existing = new Set(proposals.map((p) => p.label));
     for (const [label, on] of Object.entries(vocabApply.addMissing)) {
@@ -1157,6 +1164,39 @@ export default function DataRuns() {
           : prev,
       );
       setActionNote("LLM-Abgleich geladen — Zuordnungen prüfen, dann übernehmen.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setVocabMapBusy(false);
+    }
+  };
+
+  /** Rohdaten aktualisieren: LLM überarbeitet den Roh-Vorschlag anhand der Auswahl. */
+  const updateProposals = async () => {
+    if (!vocabApply || !vocabCheck || vocabMapBusy) return;
+    setVocabMapBusy(true);
+    try {
+      const addMissing = Object.entries(vocabApply.addMissing)
+        .filter(([, on]) => on)
+        .map(([l]) => l);
+      const res = await fetch(`/api/imports/${cfg.sourceId}/update-proposals`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider_id: cfg.providerId,
+          raw: rawProposal,
+          mapping: vocabApply.mapping,
+          add_missing: addMissing,
+          vocabulary: vocabCheck.vocabulary,
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (typeof data.raw === "string") setRawProposal(data.raw);
+      const labels = (Array.isArray(data.labels) ? data.labels : []).map((p: { label: string }) => p.label);
+      setLabelProposals(Array.isArray(data.labels) ? data.labels : []);
+      await runVocabCheck(labels);
+      setActionNote(`Rohdaten aktualisiert (${labels.length} Labels nach Auswahl)`);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1420,6 +1460,7 @@ export default function DataRuns() {
       const stepKeys: Array<keyof RunConfig | string> = [
         "sourceId", "chunkStrategy", "chunkMaxChars", "chunkOverlap", "chunkLabel",
         "exampleTypes", "providerId", "aiLabels", "aiLimit", "reviewRequired", "reviewPerType",
+        "generatedExamples",
       ];
       void stepKeys;
       try {
@@ -2734,6 +2775,15 @@ export default function DataRuns() {
                             >
                               {vocabMapBusy ? "LLM-Abgleich…" : "LLM-Abgleich"}
                             </button>
+                            <button
+                              className="button button-ghost"
+                              style={{ marginTop: 4, marginLeft: 8 }}
+                              disabled={vocabMapBusy || vocabBusy || !rawProposal}
+                              onClick={() => void updateProposals()}
+                              title="LLM überarbeitet die Rohdaten anhand deiner Auswahl (Mapping + fehlende Labels)"
+                            >
+                              Rohdaten aktualisieren (LLM)
+                            </button>
                             <div className="vocab-map-list" style={{ marginTop: 6 }}>
                               {vocabCheck.unknown_in_suggestions.map((l) => (
                                 <label key={`map-${l}`} style={{ display: "flex", gap: 6, alignItems: "center" }}>
@@ -2754,6 +2804,7 @@ export default function DataRuns() {
                                     }
                                   >
                                     <option value="">ausschließen</option>
+                                    <option value={`new:${l}`}>neu: {l} (als neues Label behalten)</option>
                                     {vocabCheck.vocabulary.map((v) => (
                                       <option key={v} value={v}>{v}</option>
                                     ))}
@@ -2768,6 +2819,16 @@ export default function DataRuns() {
                           Übernehmen
                         </button>
                       </div>
+                    )}
+                    {renderedSystem && (
+                      <details style={{ marginTop: 10 }}>
+                        <summary style={{ cursor: "pointer", fontSize: 13 }}>
+                          <b>Gerenderter Prompt (system, wie ans LLM gesendet)</b>
+                        </summary>
+                        <pre className="stat-label" style={{ whiteSpace: "pre-wrap", marginTop: 4 }}>
+                          {renderedSystem}
+                        </pre>
+                      </details>
                     )}
                     {rawProposal && (
                       <div style={{ marginTop: 10 }}>
@@ -2949,6 +3010,64 @@ export default function DataRuns() {
                   Sichtung einzelnd nach Typ (nicht als Sammelstapel)
                 </label>
               </div>
+    <div className="config-panel" style={{ marginBottom: 10 }}>
+      <b style={{ fontSize: 13 }}>Trainingsbeispiele per LLM erzeugen/extrahieren</b>
+      <div className="field-row" style={{ flexWrap: "wrap", gap: 12, marginTop: 6, alignItems: "center" }}>
+        <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          <input type="radio" checked={genExMode === "extract"} onChange={() => setGenExMode("extract")} />
+          Aus Input extrahieren (Beispiele existieren bereits, z. B. BFO)
+        </label>
+        <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          <input type="radio" checked={genExMode === "generate"} onChange={() => setGenExMode("generate")} />
+          Aus dem Text neu generieren
+        </label>
+        <button
+          className="button button-primary"
+          disabled={genExBusy || !cfg.sourceId || !cfg.providerId}
+          onClick={async () => {
+            setGenExBusy(true);
+            try {
+              const res = await fetch(`/api/imports/${cfg.sourceId}/generate-examples`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  provider_id: cfg.providerId,
+                  labels: cfg.aiLabels.split(",").map((s) => s.trim()).filter(Boolean),
+                  example_types: cfg.exampleTypes,
+                  mode: genExMode,
+                  instruction: cfg.labelPrompt,
+                }),
+              });
+              if (!res.ok) throw new Error(`HTTP ${res.status}`);
+              const data = await res.json();
+              setGenEx({ raw: typeof data.raw === "string" ? data.raw : "", count: data.count ?? 0 });
+              setActionNote(`Beispiele ${genExMode === "extract" ? "extrahiert" : "generiert"}: ${data.count ?? 0}`);
+            } catch (e) {
+              setError(e instanceof Error ? e.message : String(e));
+            } finally {
+              setGenExBusy(false);
+            }
+          }}
+        >
+          {genExBusy ? "LLM läuft…" : "Beispiele generieren (LLM)"}
+        </button>
+        {genEx && (
+          <button
+            className="button button-ghost"
+            onClick={() => updateAndPersist("generatedExamples", genEx.raw)}
+            title="Übernimmt die Rohdaten in die Run-Config (Stage curation)"
+          >
+            In Run-Config übernehmen
+          </button>
+        )}
+      </div>
+      {genEx && (
+        <div style={{ marginTop: 8 }}>
+          <p className="stat-label">Rohdaten ({genEx.count} Beispiele, editierbar)</p>
+          <CodeEditor value={genEx.raw} onChange={(v) => setGenEx((p) => (p ? { ...p, raw: v } : p))} rows={10} minHeight={160} />
+        </div>
+      )}
+    </div>
     <ReviewCurationBlock
       runItems={runItems}
       hasDataset={Boolean(detail?.dataset_id)}

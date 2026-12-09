@@ -333,6 +333,8 @@ fn build_router(state: AppState) -> Router {
         .route("/api/imports/{source_id}/suggest-labels", post(routes::import_mapping::suggest_labels))
         .route("/api/sources/{source_id}/check-vocabulary", post(routes::import_mapping::check_vocabulary))
         .route("/api/imports/{source_id}/map-labels", post(routes::import_mapping::map_labels))
+        .route("/api/imports/{source_id}/update-proposals", post(routes::import_mapping::update_proposals))
+        .route("/api/imports/{source_id}/generate-examples", post(routes::import_mapping::generate_examples))
         .route("/api/sources/convert", post(routes::import_mapping::convert_source_file))
         .route(
             "/api/prompts",

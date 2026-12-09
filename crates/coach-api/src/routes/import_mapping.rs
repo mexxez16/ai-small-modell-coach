@@ -551,6 +551,113 @@ pub struct MapLabelsRequest {
     pub vocabulary: Vec<String>,
 }
 
+/// `POST /api/imports/{source_id}/update-proposals` — the LLM rewrites the raw
+/// proposal JSON honoring the user's current mapping selections (map to file
+/// label / drop / keep as new label), so the raw data panel reflects them.
+pub async fn update_proposals(
+    AxumState(state): AxumState<AppState>,
+    AxumPath(source_id): AxumPath<String>,
+    Json(body): Json<UpdateProposalsRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = source_id;
+    let provider = state
+        .provider_store
+        .get(&body.provider_id)
+        .ok_or_else(|| {
+            coach_core::CoreError::InvalidQuery(format!("unknown provider {}", body.provider_id))
+        })?;
+    let system = "You revise a label-vocabulary proposal JSON according to the user's decisions. Respond ONLY with the updated JSON object of the same shape: {\"labels\": [{\"label\": ..., \"description\": ...}, ...]}. Apply the mapping exactly: mapped proposals take the target label name, dropped proposals are removed, kept-as-new proposals stay unchanged, and all add_missing labels are appended (with a short description if derivable, else empty). Never invent labels outside vocabulary ∪ kept-new ∪ add_missing.";
+    let user = format!(
+        "Current raw proposal:\n{}\n\nUser decisions (mapping proposed->target, null=drop):\n{}\n\nLabels to add:\n{}\n\nExisting file vocabulary:\n{}",
+        body.raw,
+        serde_json::to_string_pretty(&body.mapping).unwrap_or_default(),
+        body.add_missing.join("\n"),
+        body.vocabulary.join("\n")
+    );
+    let messages = vec![
+        json!({ "role": "system", "content": system }),
+        json!({ "role": "user", "content": user }),
+    ];
+    let content = crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
+    let parsed = crate::routes::api::extract_json(&content)
+        .ok_or_else(|| coach_core::CoreError::InvalidQuery("no JSON in model output".into()))?;
+    Ok(Json(json!({
+        "raw": content,
+        "labels": normalize_label_proposals(&parsed),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateProposalsRequest {
+    pub provider_id: String,
+    pub raw: String,
+    #[serde(default)]
+    pub mapping: Value,
+    #[serde(default)]
+    pub add_missing: Vec<String>,
+    #[serde(default)]
+    pub vocabulary: Vec<String>,
+}
+
+/// `POST /api/imports/{source_id}/generate-examples` — LLM generates or
+/// extracts training examples from the source, using the stage-4 labels and
+/// the stage-3 example types. mode: "extract" (examples already exist in the
+/// file, e.g. BFO) or "generate" (derive new examples from the text).
+pub async fn generate_examples(
+    AxumState(state): AxumState<AppState>,
+    AxumPath(source_id): AxumPath<String>,
+    Json(body): Json<GenerateExamplesRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let doc = state.storage.get_source_doc(&source_id)?;
+    let provider = state
+        .provider_store
+        .get(&body.provider_id)
+        .ok_or_else(|| {
+            coach_core::CoreError::InvalidQuery(format!("unknown provider {}", body.provider_id))
+        })?;
+    let mode_word = if body.mode == "extract" { "extract the existing" } else { "generate new" };
+    let system = format!(
+        "You are the example-curation step of a spaCy training-data pipeline. {mode_word} training examples from the source data below, using ONLY these labels: {}. Example types to produce: {}. Respond ONLY with JSON: {{\"examples\": [{{\"text\": \"...\", \"labels\": [\"...\"], \"type\": \"example|negative|contrastive|relation\"}}]}}. For negative examples use labels: []. For relation/triplet examples use \"relation\": {{\"subject\": ..., \"predicate\": ..., \"object\": ...}}.",
+        body.labels.join(", "),
+        body.example_types.join(", ")
+    );
+    let user = format!(
+        "Source file: {} ({} chars). Excerpt:\n{}\n\nAdditional instruction:\n{}",
+        doc.name,
+        doc.content.chars().count(),
+        crate::routes::api::truncate_text(&doc.content, 12000),
+        body.instruction
+    );
+    let messages = vec![
+        json!({ "role": "system", "content": system }),
+        json!({ "role": "user", "content": user }),
+    ];
+    let content = crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
+    let parsed = crate::routes::api::extract_json(&content).ok_or_else(|| {
+        coach_core::CoreError::InvalidQuery(format!("no JSON in model output: {}", crate::routes::api::truncate_text(&content, 120)))
+    })?;
+    let n = parsed.get("examples").and_then(|e| e.as_array()).map(|a| a.len()).unwrap_or(0);
+    Ok(Json(json!({ "raw": content, "count": n, "examples": parsed.get("examples").cloned().unwrap_or(json!([])) })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GenerateExamplesRequest {
+    pub provider_id: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub example_types: Vec<String>,
+    /// "extract" | "generate"
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub instruction: String,
+}
+
+fn default_mode() -> String {
+    "generate".into()
+}
+
 /// `POST /api/imports/{source_id}/suggest-labels` — LLM proposals for the
 /// label vocabulary, aware of the pipeline context (target schema, example
 /// types, mapping) and an optional free user prompt.
@@ -758,6 +865,9 @@ pub async fn suggest_labels(
         // Full model answer (post-parse) so the UI can show and edit the
         // original proposal instead of only the normalized labels.
         "raw": content,
+        // The fully rendered system prompt (all placeholders replaced) so the
+        // UI can show exactly what was sent to the model.
+        "system": system,
     })))
 }
 
