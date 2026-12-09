@@ -34,7 +34,7 @@ use utoipa::OpenApi;
 
 #[openapi(
 
-    info(title = "AI Small Modell Coach API", version = "0.1.0"),
+    info(title = "AI Small Modell Coach API", version = env!("CARGO_PKG_VERSION")),
 
     paths(
 
