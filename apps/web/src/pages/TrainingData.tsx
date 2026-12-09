@@ -236,6 +236,7 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
       const payload = {
         provider_id: providers.find((p) => p.kind === "openai_compatible")?.id,
         item_ids: Array.from(selected),
+        target_component: "textcat",
         instruction: annotationInstruction,
         labels: annotationLabels
           .split(",")
