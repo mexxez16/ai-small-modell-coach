@@ -1044,9 +1044,9 @@ export default function DataRuns() {
         userText: [
           "[Label-Analyse-Call]",
           `Ziel: ${cfg.targetComponent || "(offen)"} (${cfg.targetMode || "?"}) · Example types: ${cfg.exampleTypes.join(", ")}`,
-          `Multi-Label: ${isMultiLabel(cfg) ? "aktiv (textcat)" : "inaktiv (nur textcat)"}`,
-          `Label-Vokabular: ${cfg.aiLabels.trim() || "(noch leer)"}`,
-          `User prompt: ${cfg.labelPrompt.trim() || "(kein zusätzlicher Prompt — nur Sample + Kontext)"}`,
+          `Multi-Label: ${isMultiLabel(cfg) ? "active (textcat)" : "inactive (textcat only)"}`,
+          `Label vocabulary: ${cfg.aiLabels.trim() || "(empty)"}`,
+          `User prompt: ${cfg.labelPrompt.trim() || "(no additional prompt — sample + context only)"}`,
         ].join("\n"),
         assistantText: typeof data.raw === "string" ? data.raw : JSON.stringify(data.labels ?? []),
       }));
@@ -1126,7 +1126,7 @@ export default function DataRuns() {
     const nMap = Object.values(vocabApply.mapping).filter((t) => !!t).length;
     const nDrop = Object.values(vocabApply.mapping).filter((t) => t === null).length;
     setActionNote(
-      `Vokabular übernommen: ${nAdd} ergänzt, ${nMap} zugeordnet, ${nDrop} ausgeschlossen`,
+      `Vocabulary applied: ${nAdd} added, ${nMap} mapped, ${nDrop} dropped`,
     );
   };
 
@@ -1240,7 +1240,7 @@ export default function DataRuns() {
     } catch {
       /* no JSON in reply — keep raw only, suggestions unchanged */
     }
-    setActionNote("Roh-Proposal aus dem Label-Chat übernommen.");
+    setActionNote("Raw proposal adopted from the label chat.");
   };
 
 
@@ -2232,11 +2232,10 @@ export default function DataRuns() {
                 </p>
               )}
               <div className="config-panel" style={{ marginTop: 6 }}>
-                <b>Quell-Format (xlsx/csv → JSON)</b>
+                <b>Source format (xlsx/csv → JSON)</b>
                 <p className="stat-label" style={{ marginTop: 2 }}>
-                  Excel-/Text-Tabellen werden einmalig in eine JSON-Quelle
-                  umgewandelt und als Quelle gesetzt — danach arbeitet die
-                  Pipeline ausschliesslich mit JSON.
+                  Excel/text tables are converted once into a JSON source and set as
+                  the source — the pipeline then works exclusively with JSON.
                 </p>
                 <div className="field-row" style={{ gap: 8, marginTop: 6 }}>
                   <input
@@ -2266,8 +2265,7 @@ export default function DataRuns() {
               <div className="config-panel" style={{ marginTop: 6 }}>
                 <b>Pre-Processing-Optionen</b>
                 <p className="stat-label" style={{ marginTop: 2 }}>
-                  Deterministische Transformationen vor dem Chunking. Läuft nur,
-                  wenn der Run eine aktuelle Quell-Datei hat (Schritt 1).
+                  Deterministic transformations before chunking. Only runs when the run has a current source file (step 1).
                 </p>
                 <div
                   style={{
@@ -2283,7 +2281,7 @@ export default function DataRuns() {
                       checked={cfg.ppWhitespace}
                       onChange={(e) => updateAndPersist("ppWhitespace", e.target.checked)}
                     />{" "}
-                    Whitespace normalisieren
+                    Normalize whitespace
                   </label>
                   <label>
                     <input
@@ -2291,7 +2289,7 @@ export default function DataRuns() {
                       checked={cfg.ppUnicode}
                       onChange={(e) => updateAndPersist("ppUnicode", e.target.checked)}
                     />{" "}
-                    Unicode bereinigen
+                    Normalize Unicode
                   </label>
                   <label>
                     <input
@@ -2299,7 +2297,7 @@ export default function DataRuns() {
                       checked={cfg.ppStripMarkup}
                       onChange={(e) => updateAndPersist("ppStripMarkup", e.target.checked)}
                     />{" "}
-                    HTML/Markdown entfernen
+                    Remove HTML/Markdown
                   </label>
                   <label>
                     <input
@@ -2307,7 +2305,7 @@ export default function DataRuns() {
                       checked={cfg.ppLowercase}
                       onChange={(e) => updateAndPersist("ppLowercase", e.target.checked)}
                     />{" "}
-                    Kleinbuchstaben (Case-Folding)
+                    Lowercase (case folding)
                   </label>
                   <label>
                     <input
@@ -2315,7 +2313,7 @@ export default function DataRuns() {
                       checked={cfg.ppRedactPii}
                       onChange={(e) => updateAndPersist("ppRedactPii", e.target.checked)}
                     />{" "}
-                    PII schwärzen (E-Mail, URL, Telefon)
+                    Redact PII (email, URL, phone)
                   </label>
                   <label>
                     <input
@@ -2323,31 +2321,31 @@ export default function DataRuns() {
                       checked={cfg.ppDedup}
                       onChange={(e) => updateAndPersist("ppDedup", e.target.checked)}
                     />{" "}
-                    Duplikate überspringen
+                    Skip duplicates
                   </label>
                 </div>
                 <div className="field-row" style={{ gap: 12, marginTop: 8, flexWrap: "wrap" }}>
                   <label>
-                    Min. Zeichen
+                    Min. chars
                     <input
                       className="input"
                       type="number"
                       min={0}
                       value={cfg.ppMinLen}
                       onChange={(e) => updateAndPersist("ppMinLen", Number(e.target.value))}
-                      title="Gilt pro Item (bzw. pro Chunk) NACH dem Pre-Processing, in Zeichen. 0 = aus; kürzere Items werden übersprungen."
+                      title="Applies per item (or per chunk) AFTER pre-processing, in characters. 0 = off; shorter items are skipped."
                       style={{ width: 70, marginLeft: 6 }}
                     />
                   </label>
                   <label>
-                    Max. Zeichen
+                    Max. chars
                     <input
                       className="input"
                       type="number"
                       min={0}
                       value={cfg.ppMaxLen}
                       onChange={(e) => updateAndPersist("ppMaxLen", Number(e.target.value))}
-                      title="Gilt pro Item (bzw. pro Chunk) NACH dem Pre-Processing, in Zeichen. 0 = aus; längere Items werden übersprungen."
+                      title="Applies per item (or per chunk) AFTER pre-processing, in characters. 0 = off; longer items are skipped."
                       style={{ width: 70, marginLeft: 6 }}
                     />
                   </label>
@@ -2361,14 +2359,13 @@ export default function DataRuns() {
                       type="checkbox"
                       checked={cfg.useChunk}
                       onChange={(e) => updateAndPersist("useChunk", e.target.checked)}
-                      title="Chunking aktivieren"
+                      title="Enable chunking"
                     />
-                    Chunking aktivieren
+                    Enable chunking
                   </label>
                 </div>
                 <p className="stat-label" style={{ marginTop: 2 }}>
-                  Für kleine Quellen kann Chunking deaktiviert bleiben — das Dokument
-                  geht dann als ein einzelnes Item in die Pipeline.
+                  For small sources, chunking can stay disabled — the document then enters the pipeline as a single item.
                 </p>
                 <div className="field-row" style={{ marginTop: 6 }}>
                 <select className="select" value={cfg.chunkStrategy} onChange={(e) => updateAndPersist("chunkStrategy", e.target.value)} disabled={!cfg.useChunk} aria-label="Strategie">
@@ -2377,7 +2374,7 @@ export default function DataRuns() {
                   <option value="window">Gleitendes Fenster</option>
                 </select>
                 <label>
-                  max. Zeichen
+                  max. chars
                   <input
                     className="input"
                     type="number"
@@ -2480,8 +2477,7 @@ export default function DataRuns() {
                   )}
                   {cfg.targetMode === "multi_label" && cfg.targetComponent !== "textcat" && (
                     <span className="stat-label">
-                      Multi-Label ist inaktiv — in spaCy nur über textcat
-                      (exclusive_classes=false) möglich.
+                      Multi-label is inactive — in spaCy only possible via textcat (exclusive_classes=false).
                     </span>
                   )}
                 </div>
@@ -2552,7 +2548,7 @@ export default function DataRuns() {
                   ))}
                 </select>
                 <span className="stat-label" style={{ fontWeight: 600 }}>
-                  Multi-Label: {isMultiLabel(cfg) ? "aktiv" : "inaktiv (nur textcat)"}
+                  Multi-Label: {isMultiLabel(cfg) ? "active" : "inactive (textcat only)"}
                 </span>
                 <label>
                   Limit <HelpBubble helpId="processing.limit" />
@@ -2569,20 +2565,18 @@ export default function DataRuns() {
               </div>
               <div className="config-panel" style={{ marginTop: 8 }}>
                 <b style={{ fontSize: 13 }}>
-                  Label-Strategie <HelpBubble helpId="pipeline.labels" />
+                  Label strategy <HelpBubble helpId="pipeline.labels" />
                 </b>
                 <span className="stat-label" style={{ marginLeft: 8, fontWeight: 600 }}>
-                  Multi-Label: {isMultiLabel(cfg) ? "aktiv" : "inaktiv (nur textcat)"}
+                  Multi-Label: {isMultiLabel(cfg) ? "active" : "inactive (textcat only)"}
                 </span>
                 <p className="stat-label" style={{ marginTop: 2 }}>
-                  Wie die Label-Vokabular bestimmt wird — deterministisch aus dem
-                  importierten Datensatz, manuell eingetragen oder per LLM aus der
-                  Quell-Stichprobe vorgeschlagen.
+                  How the label vocabulary is determined — derived deterministically from the imported dataset, entered manually, or proposed by the LLM from the source sample.
                 </p>
                 <div className="field-row" style={{ flexWrap: "wrap", gap: 8, marginTop: 6 }}>
                   <select
                     className="select"
-                    aria-label="Label-Strategie"
+                    aria-label="Label strategy"
                     value={labelMode}
                     onChange={(e) => {
                       const mode = e.target.value as typeof labelMode;
@@ -2628,11 +2622,10 @@ export default function DataRuns() {
                       checked={cfg.strictLabels}
                       onChange={(e) => updateAndPersist("strictLabels", e.target.checked)}
                     />
-                    Label-Vokabular erzwingen
+                    Enforce label vocabulary
                   </label>
                   <span className="stat-label">
-                    An: unbekannte LLM-Labels verwerfen das Item. Aus: Item bleibt,
-                    unbekannte Labels werden in der Curation markiert.
+                    On: unknown LLM labels discard the item. Off: the item stays, unknown labels are marked in curation.
                   </span>
                 </div>
                 {labelMode === "llm" && (
@@ -2651,9 +2644,9 @@ export default function DataRuns() {
                             if (p) updateAndPersist("labelPrompt", p.content);
                           }}
                           disabled={userPrompts.length === 0}
-                          title="Gespeicherten User-Prompt aus der Prompt Library einsetzen"
+                          title="Use a saved user prompt from the prompt library"
                         >
-                          <option value="">— aus Bibliothek —</option>
+                          <option value="">— from library —</option>
                           {userPrompts.map((p) => (
                             <option key={p.id} value={p.id}>
                               {p.name}
@@ -2713,9 +2706,9 @@ export default function DataRuns() {
                         className="button button-ghost"
                         onClick={() => void runVocabCheck(labelProposals.map((p) => p.label))}
                         disabled={!cfg.sourceId || vocabBusy || labelProposals.length === 0}
-                        title="Deterministischer Abgleich: Suggestions gegen das Label-Vokabular der Quell-Datei (kein LLM)"
+                        title="Deterministic match: suggestions against the label vocabulary of the source file (no LLM)"
                       >
-                        {vocabBusy ? "Checking…" : "Vokabular abgleichen"}
+                        {vocabBusy ? "Checking…" : "Match vocabulary"}
                       </button>
                       {vocabCheck && (
                         <span
@@ -2824,7 +2817,7 @@ export default function DataRuns() {
                         )}
 
                         <button className="button button-primary" onClick={applyVocabActions} style={{ marginTop: 8 }}>
-                          Übernehmen
+                          Apply
                         </button>
                       </div>
                     )}
@@ -2878,11 +2871,10 @@ export default function DataRuns() {
                       Label-Chat
                     </b>
                     <p className="stat-label" style={{ marginTop: 2 }}>
-                      Führt den durch „Get label suggestions" gestarteten Chat
-                      fort: Streaming-Output + thinking, abbrechenbar. Die
-                      Artefakte oben (Suggestions, Rohdaten) sind fixe
-                      Anker — aus jeder Antwort lassen sich verfeinerte
-                      Roh-Proposals direkt zurückholen.
+                      Continues the chat started by "Get label suggestions":
+                      streaming output + thinking, cancellable. The artifacts
+                      above (suggestions, raw data) are fixed anchors — refined
+                      raw proposals can be fetched directly from every reply.
                     </p>
                     <PromptChatBox
                       providers={providers}
@@ -3015,7 +3007,7 @@ export default function DataRuns() {
                     onChange={(e) => updateAndPersist("reviewPerType", e.target.checked)}
                     disabled={!cfg.reviewRequired}
                   />
-                  Sichtung einzelnd nach Typ (nicht als Sammelstapel)
+                  Review individually by type (not as a bulk pile)
                 </label>
               </div>
     <div className="config-panel" style={{ marginBottom: 10 }}>
