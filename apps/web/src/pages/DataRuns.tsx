@@ -995,7 +995,7 @@ export default function DataRuns() {
   const [vocabApply, setVocabApply] = useState<{
     addMissing: Record<string, boolean>;
     dropUnknown: Record<string, boolean>;
-    /** proposed label -> target file label, or null = ausschließen */
+    /** proposed label -> target file label, or null = drop */
     mapping: Record<string, string | null>;
   } | null>(null);
   const [vocabMapBusy, setVocabMapBusy] = useState(false);
@@ -1078,7 +1078,7 @@ export default function DataRuns() {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data: VocabCheckResult = await res.json();
       setVocabCheck(data);
-      // Checkboxen: fehlende vorselektiert (übernehmen); unbekannte default: ausschließen.
+      // Checkboxes: missing preselected (accept); unknown default: drop.
       setVocabApply({
         addMissing: Object.fromEntries(data.missing_from_suggestions.map((l) => [l, true])),
         dropUnknown: Object.fromEntries(data.unknown_in_suggestions.map((l) => [l, true])),
@@ -1130,7 +1130,7 @@ export default function DataRuns() {
     );
   };
 
-  /** LLM-Abgleich: das Modell mappt Vorschläge auf das Datei-Vokabular. */
+  /** LLM mapping: the model maps proposals onto the file vocabulary. */
   const llmMapVocab = async () => {
     if (!vocabCheck || vocabMapBusy) return;
     setVocabMapBusy(true);
@@ -1163,7 +1163,7 @@ export default function DataRuns() {
             }
           : prev,
       );
-      setActionNote("LLM-Abgleich geladen — Zuordnungen prüfen, dann übernehmen.");
+      setActionNote("LLM mapping loaded — review the assignments, then apply.");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1171,7 +1171,7 @@ export default function DataRuns() {
     }
   };
 
-  /** Rohdaten aktualisieren: LLM überarbeitet den Roh-Vorschlag anhand der Auswahl. */
+  /** Update raw data: the LLM rewrites the raw proposal based on your selection. */
   const updateProposals = async () => {
     if (!vocabApply || !vocabCheck || vocabMapBusy) return;
     setVocabMapBusy(true);
@@ -1196,7 +1196,17 @@ export default function DataRuns() {
       const labels = (Array.isArray(data.labels) ? data.labels : []).map((p: { label: string }) => p.label);
       setLabelProposals(Array.isArray(data.labels) ? data.labels : []);
       await runVocabCheck(labels);
-      setActionNote(`Rohdaten aktualisiert (${labels.length} Labels nach Auswahl)`);
+      // Feed the updated raw proposal into the label chat log as a new turn.
+      setLabelChatSeed((prev) => ({
+        n: (prev?.n ?? 0) + 1,
+        userText: [
+          "[Update-Proposals-Call]",
+          `Mapping applied: ${JSON.stringify(vocabApply.mapping)}`,
+          `Missing added: ${addMissing.join(", ") || "—"}`,
+        ].join("\n"),
+        assistantText: typeof data.raw === "string" ? data.raw : "",
+      }));
+      setActionNote(`Raw data updated (${labels.length} labels after selection)`);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -2729,16 +2739,15 @@ export default function DataRuns() {
                     {vocabCheck && vocabApply && (
                       <div className="config-panel" style={{ marginTop: 8 }}>
                         <b style={{ fontSize: 13 }}>
-                          Abgleich mit Datei-Vokabular (Feld: {vocabCheck.field})
+                          Match against file vocabulary (field: {vocabCheck.field})
                         </b>
                         <p className="stat-label" style={{ marginTop: 2 }}>
-                          Fehlende Labels ergänzen, unbekannte ausschließen, Umbenennungen
-                          korrigieren — dann übernehmen.
+                          Add missing labels, drop unknown ones, correct renames — then apply.
                         </p>
                         {vocabCheck.missing_from_suggestions.length > 0 && (
                           <div style={{ marginTop: 6 }}>
                             <b style={{ fontSize: 12 }}>
-                              Fehlend (in Datei, nicht vorgeschlagen)
+                              Missing (in file, not proposed)
                             </b>
                             <div className="example-types-grid" style={{ marginTop: 2 }}>
                               {vocabCheck.missing_from_suggestions.map((l) => (
@@ -2762,10 +2771,9 @@ export default function DataRuns() {
                         )}
                         {vocabCheck.unknown_in_suggestions.length > 0 && (
                           <div style={{ marginTop: 6 }}>
-                            <b style={{ fontSize: 12 }}>Zuordnung unbekannter Vorschläge</b>
+                            <b style={{ fontSize: 12 }}>Mapping of unknown suggestions</b>
                             <p className="stat-label" style={{ marginTop: 2 }}>
-                              „LLM-Abgleich" lässt das Modell Vorschläge auf Datei-Labels map
-                              pen — jede Zuordnung bleibt per Dropdown editierbar.
+                              "LLM mapping" lets the model map suggestions onto file labels — every assignment stays editable via dropdown.
                             </p>
                             <button
                               className="button button-ghost"
@@ -2773,16 +2781,16 @@ export default function DataRuns() {
                               disabled={vocabMapBusy || vocabBusy}
                               onClick={() => void llmMapVocab()}
                             >
-                              {vocabMapBusy ? "LLM-Abgleich…" : "LLM-Abgleich"}
+                              {vocabMapBusy ? "LLM mapping…" : "LLM mapping"}
                             </button>
                             <button
                               className="button button-ghost"
                               style={{ marginTop: 4, marginLeft: 8 }}
                               disabled={vocabMapBusy || vocabBusy || !rawProposal}
                               onClick={() => void updateProposals()}
-                              title="LLM überarbeitet die Rohdaten anhand deiner Auswahl (Mapping + fehlende Labels)"
+                              title="The LLM rewrites the raw data based on your selection (mapping + missing labels)"
                             >
-                              Rohdaten aktualisieren (LLM)
+                              Update raw data (LLM)
                             </button>
                             <div className="vocab-map-list" style={{ marginTop: 6 }}>
                               {vocabCheck.unknown_in_suggestions.map((l) => (
@@ -2803,8 +2811,8 @@ export default function DataRuns() {
                                       )
                                     }
                                   >
-                                    <option value="">ausschließen</option>
-                                    <option value={`new:${l}`}>neu: {l} (als neues Label behalten)</option>
+                                    <option value="">drop</option>
+                                    <option value={`new:${l}`}>new: {l} (keep as new label)</option>
                                     {vocabCheck.vocabulary.map((v) => (
                                       <option key={v} value={v}>{v}</option>
                                     ))}
@@ -2823,7 +2831,7 @@ export default function DataRuns() {
                     {renderedSystem && (
                       <details style={{ marginTop: 10 }}>
                         <summary style={{ cursor: "pointer", fontSize: 13 }}>
-                          <b>Gerenderter Prompt (system, wie ans LLM gesendet)</b>
+                          <b>Rendered prompt (system, as sent to the LLM)</b>
                         </summary>
                         <pre className="stat-label" style={{ whiteSpace: "pre-wrap", marginTop: 4 }}>
                           {renderedSystem}
@@ -2832,7 +2840,7 @@ export default function DataRuns() {
                     )}
                     {rawProposal && (
                       <div style={{ marginTop: 10 }}>
-                        <b style={{ fontSize: 13 }}>Rohdaten der Antwort (editierbar)</b>
+                        <b style={{ fontSize: 13 }}>Raw response data (editable)</b>
                         <CodeEditor
                           value={rawProposal}
                           onChange={setRawProposal}
@@ -3011,15 +3019,15 @@ export default function DataRuns() {
                 </label>
               </div>
     <div className="config-panel" style={{ marginBottom: 10 }}>
-      <b style={{ fontSize: 13 }}>Trainingsbeispiele per LLM erzeugen/extrahieren</b>
+      <b style={{ fontSize: 13 }}>Generate/extract training examples via LLM</b>
       <div className="field-row" style={{ flexWrap: "wrap", gap: 12, marginTop: 6, alignItems: "center" }}>
         <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
           <input type="radio" checked={genExMode === "extract"} onChange={() => setGenExMode("extract")} />
-          Aus Input extrahieren (Beispiele existieren bereits, z. B. BFO)
+          Extract from input (examples already exist, e.g. BFO)
         </label>
         <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
           <input type="radio" checked={genExMode === "generate"} onChange={() => setGenExMode("generate")} />
-          Aus dem Text neu generieren
+          Generate new from the text
         </label>
         <button
           className="button button-primary"
@@ -3041,7 +3049,7 @@ export default function DataRuns() {
               if (!res.ok) throw new Error(`HTTP ${res.status}`);
               const data = await res.json();
               setGenEx({ raw: typeof data.raw === "string" ? data.raw : "", count: data.count ?? 0 });
-              setActionNote(`Beispiele ${genExMode === "extract" ? "extrahiert" : "generiert"}: ${data.count ?? 0}`);
+              setActionNote(`Examples ${genExMode === "extract" ? "extracted" : "generated"}: ${data.count ?? 0}`);
             } catch (e) {
               setError(e instanceof Error ? e.message : String(e));
             } finally {
@@ -3049,21 +3057,21 @@ export default function DataRuns() {
             }
           }}
         >
-          {genExBusy ? "LLM läuft…" : "Beispiele generieren (LLM)"}
+          {genExBusy ? "LLM running…" : "Generate examples (LLM)"}
         </button>
         {genEx && (
           <button
             className="button button-ghost"
             onClick={() => updateAndPersist("generatedExamples", genEx.raw)}
-            title="Übernimmt die Rohdaten in die Run-Config (Stage curation)"
+            title="Saves the raw data into the run config (curation stage)"
           >
-            In Run-Config übernehmen
+            Save to run config
           </button>
         )}
       </div>
       {genEx && (
         <div style={{ marginTop: 8 }}>
-          <p className="stat-label">Rohdaten ({genEx.count} Beispiele, editierbar)</p>
+          <p className="stat-label">Raw data ({genEx.count} examples, editable)</p>
           <CodeEditor value={genEx.raw} onChange={(v) => setGenEx((p) => (p ? { ...p, raw: v } : p))} rows={10} minHeight={160} />
         </div>
       )}
