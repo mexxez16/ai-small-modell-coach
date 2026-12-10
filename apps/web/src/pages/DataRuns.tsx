@@ -2612,7 +2612,7 @@ export default function DataRuns() {
                     />
                   )}
                   {labelMode === "llm" && (
-                    <div className="field-row" style={{ gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                    <div className="field-row" style={{ gap: 10, alignItems: "center", flexWrap: "wrap", flexBasis: "100%", marginTop: 6 }}>
                       <button
                         className="button button-primary"
                         onClick={() => void fetchLabelProposals()}
