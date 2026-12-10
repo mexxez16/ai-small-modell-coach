@@ -2844,13 +2844,11 @@ export default function DataRuns() {
                       </div>
                     )}
                     {renderedSystem && (
-                      <details style={{ marginTop: 10 }}>
+                      <details style={{ marginTop: 10 }} open>
                         <summary style={{ cursor: "pointer", fontSize: 13 }}>
                           <b>Rendered prompt (system, as sent to the LLM)</b>
                         </summary>
-                        <pre className="stat-label" style={{ whiteSpace: "pre-wrap", marginTop: 4 }}>
-                          {renderedSystem}
-                        </pre>
+                        <CodeEditor value={renderedSystem} onChange={() => {}} rows={16} minHeight={220} />
                       </details>
                     )}
                     {rawProposal && (
@@ -3093,9 +3091,9 @@ export default function DataRuns() {
         <div style={{ marginTop: 8 }}>
           <p className="stat-label">Raw data ({genEx.count} examples, editable){genEx.truncated ? " — WARNING: output truncated" : ""}</p>
           {genEx.system && (
-            <details style={{ marginTop: 6 }}>
+            <details style={{ marginTop: 6 }} open>
               <summary style={{ cursor: "pointer", fontSize: 12 }}><b>Rendered prompt (system)</b></summary>
-              <pre className="stat-label" style={{ whiteSpace: "pre-wrap", marginTop: 4 }}>{genEx.system}</pre>
+              <CodeEditor value={genEx.system} onChange={() => {}} rows={14} minHeight={200} />
             </details>
           )}
           <CodeEditor value={genEx.raw} onChange={(v) => setGenEx((p) => (p ? { ...p, raw: v } : p))} rows={10} minHeight={160} />

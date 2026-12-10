@@ -620,7 +620,7 @@ pub async fn generate_examples(
         })?;
     let mode_word = if body.mode == "extract" { "extract the existing" } else { "generate new" };
     let system = format!(
-        "You are the example-curation step of a spaCy training-data pipeline. {mode_word} training examples from the source data below, using ONLY these labels: {}. Example types to produce: {}. Respond ONLY with JSON: {{\"examples\": [{{\"text\": \"...\", \"labels\": [\"...\"], \"type\": \"example|negative|contrastive|relation\"}}]}}. For negative examples use labels: []. For relation/triplet examples use \"relation\": {{\"subject\": ..., \"predicate\": ..., \"object\": ...}}.",
+        "You are the example-curation step of a spaCy training-data pipeline. {mode_word} training examples from the source data below.\n\nLabels (use ONLY these; multi-label: assign the FULL applicable set, i.e. every ancestor class from the vocabulary, not just the leaf): {}\nExample types to produce (exactly these): {}\n\nRules:\n- type \"example\": labels = the complete applicable label set (all ancestors up to the root), text taken from or derived from the source.\n- type \"negative\": labels MUST be [] and the text must genuinely not belong to any label.\n- type \"contrastive\": MUST compare two items with different labels (\"A ... vs B ...\"); labels = the positive side's label set.\n- type \"relation\": use \"relation\": {{\"subject\": ..., \"predicate\": ..., \"object\": ...}}.\n- Produce AT LEAST 5 examples per enabled type, balanced across types.\n- Output COMPLETE JSON only — never stop mid-object: {{\"examples\": [...]}}. Completeness over brevity.",
         body.labels.join(", "),
         body.example_types.join(", ")
     );
