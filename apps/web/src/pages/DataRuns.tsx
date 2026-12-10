@@ -2595,7 +2595,7 @@ export default function DataRuns() {
                       setLabelMode(mode);
                       if (mode === "deterministisch") updateAndPersist("aiLabels", "");
                     }}
-                    style={{ width: 260 }}
+                    style={{ width: 260, maxWidth: "100%" }}
                   >
                     <option value="deterministisch">Deterministic: derive labels from the dataset</option>
                     <option value="manuell">Manual: set labels explicitly</option>
@@ -2604,7 +2604,7 @@ export default function DataRuns() {
                   {(labelMode === "manuell" || labelMode === "llm") && (
                     <input
                       className="input"
-                      style={{ width: 320 }}
+                      style={{ width: 320, minWidth: 160, flex: "1 1 220px", maxWidth: "100%" }}
                       placeholder={labelMode === "manuell" ? "Allowed labels (comma-separated)" : "Suggestion labels (comma-separated, empty = auto-accepted)"}
                       value={cfg.aiLabels}
                       onChange={(e) => updateAndPersist("aiLabels", e.target.value)}
@@ -2612,7 +2612,7 @@ export default function DataRuns() {
                     />
                   )}
                   {labelMode === "llm" && (
-                    <div className="field-row" style={{ gap: 10, alignItems: "center" }}>
+                    <div className="field-row" style={{ gap: 10, alignItems: "center", flexWrap: "wrap" }}>
                       <button
                         className="button button-primary"
                         onClick={() => void fetchLabelProposals()}
