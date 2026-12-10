@@ -39,12 +39,14 @@ test: build
 	$(VENV_PY) -m pytest python/tests -m ""
 	cd apps/web && npx tsc --noEmit
 
+COACH_PORT ?= 8951
+
 serve: build
 	@if [ -d apps/web/dist ]; then \
-		COACH_WEB_DIST="$$(pwd)/apps/web/dist" cargo run -p coach-api; \
+		COACH_PORT=$(COACH_PORT) COACH_WEB_DIST="$$(pwd)/apps/web/dist" cargo run -p coach-api; \
 	else \
 		echo "Hinweis: apps/web/dist fehlt — nur API, keine UI (make web-build)"; \
-		cargo run -p coach-api; \
+		COACH_PORT=$(COACH_PORT) cargo run -p coach-api; \
 	fi
 
 wheel: $(VENV)/bin/activate

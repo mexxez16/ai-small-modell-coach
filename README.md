@@ -125,8 +125,8 @@ make wheel
 make web-build
 
 # 5. Run the API server (serves the built frontend too)
-#    Default port is 8901; if it is taken, the server scans upward
-#    (8901, 8902, ...). Set COACH_PORT=<n> to pin an exact port.
+#    Standard URL: http://127.0.0.1:8951  (COACH_PORT defaults to 8951;
+#    without it the server scans upward from 8901)
 make serve
 
 # 6. Run tests (Rust unit tests, Python smoke tests, frontend typecheck)
@@ -141,7 +141,7 @@ Logging a spaCy training run with the coach logger:
 # in your spaCy training config
 [training.logger]
 @loggers = "coach_spacy.logger:coach_logger"
-api_url = "http://127.0.0.1:8901"
+api_url = "http://127.0.0.1:8951"
 run_name = "textcat-baseline"
 ```
 
@@ -152,7 +152,7 @@ python -m coach_spacy.render --model en_core_web_sm --host 127.0.0.1 --port 8100
 ```
 
 All REST endpoints are documented in the served OpenAPI spec at
-`http://127.0.0.1:8901/api/openapi.json`; live metric/chat/job streams run
+`http://127.0.0.1:8951/api/openapi.json`; live metric/chat/job streams run
 over `/ws/metrics`, `/ws/chat`, `/ws/jobs` and `/ws/terminal`.
 
 ## Compatibility targets
