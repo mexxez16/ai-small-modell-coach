@@ -511,6 +511,8 @@ type RunConfig = {
   targetMode: string;
   targetArchitecture: string;
   generatedExamples: string;
+  lastSuggestSystem: string;
+  lastSuggestRaw: string;
 };
 
 const DEFAULT_CONFIG: RunConfig = {
@@ -533,6 +535,8 @@ const DEFAULT_CONFIG: RunConfig = {
   instruction: "",
   aiLabels: "",
   generatedExamples: "",
+  lastSuggestSystem: "",
+  lastSuggestRaw: "",
   labelPrompt: "",
   strictLabels: true,
   aiLimit: 0,
@@ -985,7 +989,8 @@ export default function DataRuns() {
   const [labelProposals, setLabelProposals] = useState<Array<{ label: string; description?: string }>>([]);
   const [rawProposal, setRawProposal] = useState("");
   const [renderedSystem, setRenderedSystem] = useState("");
-  const [genEx, setGenEx] = useState<{ raw: string; count: number } | null>(null);
+  const [selfConsistency, setSelfConsistency] = useState(false);
+  const [genEx, setGenEx] = useState<{ raw: string; count: number; system?: string; truncated?: boolean } | null>(null);
   const [genExMode, setGenExMode] = useState<"extract" | "generate">("extract");
   const [genExBusy, setGenExBusy] = useState(false);
   const [labelBusy, setLabelBusy] = useState(false);
@@ -1016,6 +1021,7 @@ export default function DataRuns() {
         body: JSON.stringify({
           user_prompt: cfg.labelPrompt,
           provider_id: cfg.providerId,
+          self_consistency: selfConsistency,
           context: {
             run_id: runId ?? "",
             target_component: cfg.targetComponent,
@@ -1037,6 +1043,8 @@ export default function DataRuns() {
       setLabelProposals(Array.isArray(data.labels) ? data.labels : []);
       setRawProposal(typeof data.raw === "string" ? data.raw : "");
       setRenderedSystem(typeof data.system === "string" ? data.system : "");
+      if (typeof data.system === "string") updateAndPersist("lastSuggestSystem", data.system);
+      if (typeof data.raw === "string") updateAndPersist("lastSuggestRaw", data.raw);
       // Seed the label chat with this call as turns 1/2 so further messages
       // continue the same conversation.
       setLabelChatSeed((prev) => ({
@@ -1093,7 +1101,7 @@ export default function DataRuns() {
   };
 
   /** Übernimmt die angekreuzten Diff-Aktionen ins Label-Feld UND in die sichtbare Vorschlagsliste. */
-  const applyVocabActions = () => {
+  const applyVocabActions = async () => {
     if (!vocabApply || !vocabCheck) return;
     const current = cfg.aiLabels.split(",").map((s) => s.trim()).filter(Boolean);
     const add: string[] = [];
@@ -1122,6 +1130,10 @@ export default function DataRuns() {
       if (on && !existing.has(label)) proposals.push({ label, description: "" });
     }
     setLabelProposals(proposals);
+    // Refresh the diff badge against the applied label set.
+    try {
+      await runVocabCheck([...new Set([...next, ...proposals.map((p) => p.label)])]);
+    } catch { /* badge refresh is best-effort */ }
     const nAdd = Object.values(vocabApply.addMissing).filter(Boolean).length;
     const nMap = Object.values(vocabApply.mapping).filter((t) => !!t).length;
     const nDrop = Object.values(vocabApply.mapping).filter((t) => t === null).length;
@@ -1470,7 +1482,7 @@ export default function DataRuns() {
       const stepKeys: Array<keyof RunConfig | string> = [
         "sourceId", "chunkStrategy", "chunkMaxChars", "chunkOverlap", "chunkLabel",
         "exampleTypes", "providerId", "aiLabels", "aiLimit", "reviewRequired", "reviewPerType",
-        "generatedExamples",
+        "generatedExamples", "lastSuggestSystem", "lastSuggestRaw",
       ];
       void stepKeys;
       try {
@@ -2600,13 +2612,23 @@ export default function DataRuns() {
                     />
                   )}
                   {labelMode === "llm" && (
-                    <button
-                      className="button button-primary"
-                      onClick={() => void fetchLabelProposals()}
-                      disabled={!cfg.providerId || labelBusy}
-                    >
-                      {labelBusy ? "Analyzing source…" : "Get label suggestions"}
-                    </button>
+                    <div className="field-row" style={{ gap: 10, alignItems: "center" }}>
+                      <button
+                        className="button button-primary"
+                        onClick={() => void fetchLabelProposals()}
+                        disabled={!cfg.providerId || labelBusy}
+                      >
+                        {labelBusy ? "Analyzing source…" : "Get label suggestions"}
+                      </button>
+                      <label style={{ display: "flex", gap: 6, alignItems: "center" }} title="3 calls, merged by majority vote for stable vocabularies">
+                        <input
+                          type="checkbox"
+                          checked={selfConsistency}
+                          onChange={(e) => setSelfConsistency(e.target.checked)}
+                        />
+                        Self-consistency (3 calls)
+                      </label>
+                    </div>
                   )}
                   {labelMode === "deterministisch" && (
                     <span className="stat-label">
@@ -2635,7 +2657,7 @@ export default function DataRuns() {
                     </h4>
                     <div className="field-row" style={{ gap: 8, marginTop: 4 }}>
                       <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        Prompt laden
+                        Load prompt
                         <select
                           className="select"
                           value=""
@@ -2655,7 +2677,7 @@ export default function DataRuns() {
                         </select>
                       </label>
                       <span className="stat-label">
-                        {userPrompts.length} in der Bibliothek — verwalten unter Data → Prompt Library
+                        {userPrompts.length} in library — manage via Data → Prompt Library
                       </span>
                     </div>
                     <p className="stat-label" style={{ marginTop: 2 }}>
@@ -2816,7 +2838,7 @@ export default function DataRuns() {
                           </div>
                         )}
 
-                        <button className="button button-primary" onClick={applyVocabActions} style={{ marginTop: 8 }}>
+                        <button className="button button-primary" onClick={() => void applyVocabActions()} style={{ marginTop: 8 }}>
                           Apply
                         </button>
                       </div>
@@ -3040,7 +3062,13 @@ export default function DataRuns() {
               });
               if (!res.ok) throw new Error(`HTTP ${res.status}`);
               const data = await res.json();
-              setGenEx({ raw: typeof data.raw === "string" ? data.raw : "", count: data.count ?? 0 });
+              setGenEx({
+                raw: typeof data.raw === "string" ? data.raw : "",
+                count: data.count ?? 0,
+                system: typeof data.system === "string" ? data.system : "",
+                truncated: Boolean(data.truncated),
+              });
+              if (data.truncated) setError("LLM output looks truncated (invalid JSON) — retry with a smaller excerpt or higher token budget.");
               setActionNote(`Examples ${genExMode === "extract" ? "extracted" : "generated"}: ${data.count ?? 0}`);
             } catch (e) {
               setError(e instanceof Error ? e.message : String(e));
@@ -3063,7 +3091,13 @@ export default function DataRuns() {
       </div>
       {genEx && (
         <div style={{ marginTop: 8 }}>
-          <p className="stat-label">Raw data ({genEx.count} examples, editable)</p>
+          <p className="stat-label">Raw data ({genEx.count} examples, editable){genEx.truncated ? " — WARNING: output truncated" : ""}</p>
+          {genEx.system && (
+            <details style={{ marginTop: 6 }}>
+              <summary style={{ cursor: "pointer", fontSize: 12 }}><b>Rendered prompt (system)</b></summary>
+              <pre className="stat-label" style={{ whiteSpace: "pre-wrap", marginTop: 4 }}>{genEx.system}</pre>
+            </details>
+          )}
           <CodeEditor value={genEx.raw} onChange={(v) => setGenEx((p) => (p ? { ...p, raw: v } : p))} rows={10} minHeight={160} />
         </div>
       )}

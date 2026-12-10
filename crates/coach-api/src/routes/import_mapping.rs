@@ -325,6 +325,9 @@ pub struct SuggestLabelsRequest {
     pub provider_id: String,
     #[serde(default)]
     pub model: Option<String>,
+    /// When true: 3 calls, labels merged by majority vote (>=2) for stability.
+    #[serde(default)]
+    pub self_consistency: bool,
     /// Pipeline context from the run config (target_component, target_mode,
     /// example_types) so the LLM sees what the labels are used for.
     #[serde(default)]
@@ -633,11 +636,17 @@ pub async fn generate_examples(
         json!({ "role": "user", "content": user }),
     ];
     let content = crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
-    let parsed = crate::routes::api::extract_json(&content).ok_or_else(|| {
-        coach_core::CoreError::InvalidQuery(format!("no JSON in model output: {}", crate::routes::api::truncate_text(&content, 120)))
-    })?;
+    let parsed = crate::routes::api::extract_json(&content);
+    let truncated = parsed.is_none();
+    let parsed = parsed.unwrap_or(json!({}));
     let n = parsed.get("examples").and_then(|e| e.as_array()).map(|a| a.len()).unwrap_or(0);
-    Ok(Json(json!({ "raw": content, "count": n, "examples": parsed.get("examples").cloned().unwrap_or(json!([])) })))
+    Ok(Json(json!({
+        "raw": content,
+        "system": system,
+        "truncated": truncated,
+        "count": n,
+        "examples": parsed.get("examples").cloned().unwrap_or(json!([])),
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -675,15 +684,25 @@ pub async fn suggest_labels(
     // Include as many items as fit the context budget (all when small).
     let sample_char_budget =
         crate::pipeline_config::PipelineConfig::load(&state.data_dir).sample_char_budget();
+    // Stratified sample: spread across the file (first/middle/last thirds plus
+    // evenly spaced picks) so sorted files don't hide whole label regions.
     let mut rows: Vec<Value> = Vec::new();
     let mut used = 0usize;
-    for r in &all_rows {
-        let s = serde_json::to_string(r).unwrap_or_default();
-        if !rows.is_empty() && used + s.len() > sample_char_budget {
-            break;
+    if !all_rows.is_empty() {
+        let n = all_rows.len();
+        let mut idx: Vec<usize> = (0..n).step_by((n / 24).max(1)).collect();
+        if idx.last() != Some(&(n - 1)) {
+            idx.push(n - 1);
         }
-        used += s.len();
-        rows.push(r.clone());
+        for i in idx {
+            let r = &all_rows[i];
+            let s = serde_json::to_string(r).unwrap_or_default();
+            if !rows.is_empty() && used + s.len() > sample_char_budget {
+                break;
+            }
+            used += s.len();
+            rows.push(r.clone());
+        }
     }
     let included_items = rows.len();
 
@@ -850,16 +869,47 @@ pub async fn suggest_labels(
         json!({ "role": "system", "content": system }),
         json!({ "role": "user", "content": user }),
     ];
-    let content = crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
-    let parsed = extract_json(&content).ok_or_else(|| {
-        coach_core::CoreError::InvalidQuery(format!(
+    let calls = if body.self_consistency { 3 } else { 1 };
+    let mut all_labels: Vec<Vec<Value>> = Vec::new();
+    let mut content = String::new();
+    for _ in 0..calls {
+        content = crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
+        if let Some(parsed) = extract_json(&content) {
+            all_labels.push(normalize_label_proposals(&parsed));
+        }
+    }
+    if all_labels.is_empty() {
+        return Err(ApiError(coach_core::CoreError::InvalidQuery(format!(
             "no JSON in model output: {}",
             truncate_text(&content, 120)
-        ))
-    })?;
-    let labels = normalize_label_proposals(&parsed);
+        ))));
+    }
+    // Majority merge (>= half of the calls), keep first-seen description.
+    let labels = if all_labels.len() == 1 {
+        all_labels.pop().unwrap()
+    } else {
+        let need = (all_labels.len() + 1) / 2;
+        let mut counts: std::collections::HashMap<String, usize> = Default::default();
+        let mut desc: std::collections::HashMap<String, String> = Default::default();
+        for set in &all_labels {
+            for l in set {
+                let name = l.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if name.is_empty() { continue; }
+                *counts.entry(name.clone()).or_insert(0) += 1;
+                desc.entry(name.clone()).or_insert_with(||
+                    l.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string());
+            }
+        }
+        let mut out: Vec<Value> = counts.into_iter()
+            .filter(|(_, c)| *c >= need)
+            .map(|(name, _)| json!({ "label": name, "description": desc.get(&name).cloned().unwrap_or_default() }))
+            .collect();
+        out.sort_by(|a, b| a["label"].as_str().cmp(&b["label"].as_str()));
+        out
+    };
     Ok(Json(json!({
         "labels": labels,
+        "calls": calls,
         "sampled_rows": rows.len(),
         "provider": provider.name,
         // Full model answer (post-parse) so the UI can show and edit the
