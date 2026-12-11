@@ -627,10 +627,89 @@ pub struct UpdateProposalsRequest {
     pub vocabulary: Vec<String>,
 }
 
+/// Per-type rule line for the generate-examples prompt. Each enabled type gets
+/// its own focused LLM call (per-type batching), so the model only has to get
+/// one kind of example right per call instead of a huge mixed JSON document.
+fn example_type_rule(t: &str) -> &'static str {
+    match t {
+        "negative" => "type \"negative\": labels MUST be [] and the text must genuinely not belong to any label.",
+        "contrastive" => "type \"contrastive\": MUST compare two items with different labels (\"A ... vs B ...\"); labels = the positive side's label set.",
+        "relation" => "type \"relation\": use \"relation\": {\"subject\": ..., \"predicate\": ..., \"object\": ...}.",
+        _ => "type \"example\": labels = the complete applicable label set (all ancestors up to the root), text taken from or derived from the source.",
+    }
+}
+
+/// Salvage complete example objects from possibly truncated LLM output:
+/// walks every balanced {...} span and keeps the ones that parse to an object
+/// with a string "text" field. Elements cut off mid-object are dropped, the
+/// rest survive — so a truncated response still yields usable examples.
+fn salvage_examples(raw: &str) -> Vec<Value> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let mut found: Vec<Value> = Vec::new();
+    let bytes = cleaned.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        // brace-match from position i, honoring strings and escapes
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut j = i;
+        let mut closed = false;
+        while j < bytes.len() {
+            let c = bytes[j];
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if c == b'\\' {
+                    esc = true;
+                } else if c == b'"' {
+                    in_str = false;
+                }
+            } else if c == b'"' {
+                in_str = true;
+            } else if c == b'{' {
+                depth += 1;
+            } else if c == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    closed = true;
+                    break;
+                }
+            }
+            j += 1;
+        }
+        if closed {
+            if let Ok(v) = serde_json::from_str::<Value>(&cleaned[i..=j]) {
+                if v.get("text").and_then(|t| t.as_str()).is_some() {
+                    found.push(v);
+                }
+            }
+        }
+        // Advance by one so nested objects inside a larger span are also tried
+        // (an outer span may be truncated or a non-example container).
+        i += 1;
+    }
+    found
+}
+
 /// `POST /api/imports/{source_id}/generate-examples` — LLM generates or
 /// extracts training examples from the source, using the stage-4 labels and
 /// the stage-3 example types. mode: "extract" (examples already exist in the
 /// file, e.g. BFO) or "generate" (derive new examples from the text).
+///
+/// Strategy against hallucination/truncation: one focused LLM call PER enabled
+/// example type (small JSON per call), no hard minimum in the prompt, forced
+/// `type` per example, partial-parse salvage of truncated output, and one
+/// targeted retry per type that still yielded zero examples.
 pub async fn generate_examples(
     AxumState(state): AxumState<AppState>,
     AxumPath(source_id): AxumPath<String>,
@@ -645,11 +724,16 @@ pub async fn generate_examples(
         })?;
     let mode_word = if body.mode == "extract" { "extract the existing" } else { "generate new" };
     let expertise = expertise_block(&body.target_component, body.multi_label, &body.example_types);
-    let system = format!(
-        "You are a Machine Learning Engineer conducting the example-curation step of a spaCy training-data pipeline. You are an expert in {expertise}. {mode_word} training examples from the source data below.\n\nLabels (use ONLY these; multi-label: assign the FULL applicable set, i.e. every ancestor class from the vocabulary, not just the leaf): {}\nExample types to produce (exactly these): {}\n\nRules:\n- type \"example\": labels = the complete applicable label set (all ancestors up to the root), text taken from or derived from the source.\n- type \"negative\": labels MUST be [] and the text must genuinely not belong to any label.\n- type \"contrastive\": MUST compare two items with different labels (\"A ... vs B ...\"); labels = the positive side's label set.\n- type \"relation\": use \"relation\": {{\"subject\": ..., \"predicate\": ..., \"object\": ...}}.\n- Produce AT LEAST 5 examples per enabled type, balanced across types.\n- Output COMPLETE JSON only — never stop mid-object: {{\"examples\": [...]}}. Completeness over brevity.",
-        body.labels.join(", "),
-        body.example_types.join(", ")
-    );
+    let types: Vec<String> = if body.example_types.is_empty() {
+        vec!["example".to_string()]
+    } else {
+        body.example_types.clone()
+    };
+    let labels_line = if body.labels.is_empty() {
+        "(none given — infer from the source)".to_string()
+    } else {
+        body.labels.join(", ")
+    };
     let user = format!(
         "Source file: {} ({} chars). Excerpt:\n{}\n\nAdditional instruction:\n{}",
         doc.name,
@@ -657,21 +741,100 @@ pub async fn generate_examples(
         crate::routes::api::truncate_text(&doc.content, 12000),
         body.instruction
     );
-    let messages = vec![
-        json!({ "role": "system", "content": system }),
-        json!({ "role": "user", "content": user }),
-    ];
-    let content = crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
-    let parsed = crate::routes::api::extract_json(&content);
-    let truncated = parsed.is_none();
-    let parsed = parsed.unwrap_or(json!({}));
-    let n = parsed.get("examples").and_then(|e| e.as_array()).map(|a| a.len()).unwrap_or(0);
+
+    let mut all_examples: Vec<Value> = Vec::new();
+    let mut systems: Vec<String> = Vec::new();
+    let mut raw_calls: Vec<String> = Vec::new();
+    let mut any_truncated = false;
+    let mut per_type: serde_json::Map<String, Value> = serde_json::Map::new();
+
+    // One focused call per enabled example type (per-type batching).
+    for t in &types {
+        let system = format!(
+            "You are a Machine Learning Engineer conducting the example-curation step of a spaCy training-data pipeline. You are an expert in {expertise}. {mode_word} training examples from the source data below.\n\nLabels (use ONLY these; multi-label: assign the FULL applicable set, i.e. every ancestor class from the vocabulary, not just the leaf): {labels_line}\n\nYour task in THIS call: produce ONLY examples of type \"{t}\".\n- {}\n\nGuidance: aim for about 5-10 diverse, high-quality examples of this type. A smaller complete set is better than padding — never fabricate source facts.\nRespond with JSON only, no prose: {{\"examples\": [{{\"text\": ..., \"labels\": [...], \"type\": \"{t}\"}}, ...]}}",
+            example_type_rule(t)
+        );
+        let messages = vec![
+            json!({ "role": "system", "content": system }),
+            json!({ "role": "user", "content": user }),
+        ];
+        let content = crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
+        let parsed = crate::routes::api::extract_json(&content);
+        let mut examples: Vec<Value> = match &parsed {
+            Some(p) => p.get("examples").and_then(|e| e.as_array()).cloned().unwrap_or_default(),
+            None => {
+                any_truncated = true;
+                salvage_examples(&content)
+            }
+        };
+        // The call was single-type — force the type, never trust the model here.
+        for ex in &mut examples {
+            if let Some(obj) = ex.as_object_mut() {
+                obj.insert("type".into(), json!(t));
+            }
+        }
+        per_type.insert(t.clone(), json!(examples.len()));
+        systems.push(format!("=== LLM call for type \"{t}\" ===\n{system}"));
+        raw_calls.push(format!("=== type: {t} ===\n{content}"));
+        all_examples.extend(examples);
+    }
+
+    // Server-side validation + targeted retry: any enabled type that yielded
+    // zero examples gets one short, focused second call.
+    for t in &types {
+        let n = per_type.get(t).and_then(|v| v.as_u64()).unwrap_or(0);
+        if n > 0 {
+            continue;
+        }
+        let system = format!(
+            "You are a Machine Learning Engineer conducting the example-curation step of a spaCy training-data pipeline. You are an expert in {expertise}.\n\nA previous attempt failed to return valid JSON for example type \"{t}\". Retry now: produce ONLY type \"{t}\" examples from the source data below. Keep it SHORT and valid — 3 to 8 examples.\n- {}\n\nLabels (use ONLY these): {labels_line}\nRespond with JSON only, no prose: {{\"examples\": [{{\"text\": ..., \"labels\": [...], \"type\": \"{t}\"}}, ...]}}",
+            example_type_rule(t)
+        );
+        let messages = vec![
+            json!({ "role": "system", "content": system }),
+            json!({ "role": "user", "content": user }),
+        ];
+        if let Ok(content) = crate::routes::assistant::call_model_once(&state, &provider, &messages).await {
+            let parsed = crate::routes::api::extract_json(&content);
+            let mut examples: Vec<Value> = match &parsed {
+                Some(p) => p.get("examples").and_then(|e| e.as_array()).cloned().unwrap_or_default(),
+                None => {
+                    any_truncated = true;
+                    salvage_examples(&content)
+                }
+            };
+            for ex in &mut examples {
+                if let Some(obj) = ex.as_object_mut() {
+                    obj.insert("type".into(), json!(t));
+                }
+            }
+            per_type.insert(t.clone(), json!(examples.len()));
+            systems.push(format!("=== Retry LLM call for type \"{t}\" ===\n{system}"));
+            raw_calls.push(format!("=== retry type: {t} ===\n{content}"));
+            all_examples.extend(examples);
+        }
+    }
+
+    // Dedupe by text content.
+    let mut seen = std::collections::HashSet::new();
+    all_examples.retain(|ex| {
+        let key = ex.get("text").and_then(|t| t.as_str()).unwrap_or("");
+        seen.insert(key.to_string())
+    });
+
+    let count = all_examples.len();
+    // `raw` stays a single {"examples": [...]} document — the UI saves it
+    // verbatim into the run config (curation stage).
+    let raw = serde_json::to_string_pretty(&json!({ "examples": &all_examples }))
+        .unwrap_or_else(|_| "{\"examples\": []}".into());
     Ok(Json(json!({
-        "raw": content,
-        "system": system,
-        "truncated": truncated,
-        "count": n,
-        "examples": parsed.get("examples").cloned().unwrap_or(json!([])),
+        "raw": raw,
+        "system": systems.join("\n\n"),
+        "raw_calls": raw_calls.join("\n\n"),
+        "truncated": any_truncated,
+        "count": count,
+        "examples": all_examples,
+        "per_type": Value::Object(per_type),
     })))
 }
 
@@ -1313,6 +1476,46 @@ mod tests {
         let hint = suggest(content);
         assert_eq!(hint["text"], "sentence");
         assert_eq!(hint["label"], "class");
+    }
+
+    #[test]
+    fn salvage_examples_recovers_complete_objects_from_truncated_output() {
+        let raw = r#"```json
+{
+  "examples": [
+    {"text": "a heart", "labels": ["object"], "type": "example"},
+    {"text": "a unicorn", "labels": [], "type": "negative"},
+    {"text": "a flock of birds", "labels": [], "type": "neg
+  ]
+}
+"#;
+        let got = salvage_examples(raw);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0]["text"], "a heart");
+        assert_eq!(got[1]["type"], "negative");
+    }
+
+    #[test]
+    fn salvage_examples_handles_escaped_quotes_and_nested_objects() {
+        let raw = r#"{"examples": [{"text": "say \"hi\" {now}", "labels": [], "type": "negative", "relation": {"subject": "a", "predicate": "b", "object": "c"}}]}"#;
+        let got = salvage_examples(raw);
+        // root object has no "text" -> only the nested example survives
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["text"], r#"say "hi" {now}"#);
+    }
+
+    #[test]
+    fn salvage_examples_returns_empty_on_garbage() {
+        assert!(salvage_examples("no json here at all").is_empty());
+        assert!(salvage_examples("{\"examples\": [{\"text\": \"cut off").is_empty());
+    }
+
+    #[test]
+    fn example_type_rule_covers_all_types() {
+        assert!(example_type_rule("example").contains("ancestors"));
+        assert!(example_type_rule("negative").contains("MUST be []"));
+        assert!(example_type_rule("contrastive").contains("vs"));
+        assert!(example_type_rule("relation").contains("predicate"));
     }
 
     #[test]

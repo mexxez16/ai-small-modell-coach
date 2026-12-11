@@ -3068,8 +3068,11 @@ export default function DataRuns() {
                 system: typeof data.system === "string" ? data.system : "",
                 truncated: Boolean(data.truncated),
               });
-              if (data.truncated) setError("LLM output looks truncated (invalid JSON) — retry with a smaller excerpt or higher token budget.");
-              setActionNote(`Examples ${genExMode === "extract" ? "extracted" : "generated"}: ${data.count ?? 0}`);
+              if (data.truncated) setError("Some LLM output was truncated — complete examples were salvaged from it; please check the raw data below.");
+              const pt = data.per_type && typeof data.per_type === "object"
+                ? Object.entries(data.per_type).map(([k, v]) => `${k}:${v}`).join(" ")
+                : "";
+              setActionNote(`Examples ${genExMode === "extract" ? "extracted" : "generated"}: ${data.count ?? 0}${pt ? ` (${pt})` : ""}`);
             } catch (e) {
               setError(e instanceof Error ? e.message : String(e));
             } finally {
