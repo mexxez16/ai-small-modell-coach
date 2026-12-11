@@ -334,6 +334,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/imports/{source_id}/suggest", get(routes::import_mapping::suggest_mapping))
         .route("/api/imports/{source_id}/suggest-labels", post(routes::import_mapping::suggest_labels))
         .route("/api/imports/{source_id}/suggest-mapping-llm", post(routes::import_mapping::suggest_mapping_llm))
+        .route("/api/imports/{source_id}/file-stats", get(routes::import_mapping::file_stats))
         .route("/api/imports/{source_id}/analyze-file", post(routes::import_mapping::analyze_file))
         .route("/api/sources/{source_id}/check-vocabulary", post(routes::import_mapping::check_vocabulary))
         .route("/api/imports/{source_id}/map-labels", post(routes::import_mapping::map_labels))

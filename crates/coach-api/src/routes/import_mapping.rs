@@ -905,7 +905,7 @@ fn excerpt_strategic(content: &str, budget: usize) -> String {
     let tail_start = content.len().saturating_sub(last);
     let mid_start = content.len() / 2 - middle / 2;
     format!(
-        "{}﻿\n…[truncated middle]…\n{}﻿\n…[truncated middle]…\n{}",
+        "{}\n…[truncated middle]…\n{}\n…[truncated middle]…\n{}",
         &content[..first],
         &content[mid_start..mid_start + middle],
         &content[tail_start..]
@@ -1081,7 +1081,7 @@ pub async fn suggest_labels(
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
         .unwrap_or_default();
-    let (schema, _label_field, _guessed) =
+    let (schema, label_field, label_guessed) =
         build_schema_block(&root, mapping.as_ref(), &context_refs, provider.num_ctx, &cfg);
 
     let source_path = state.data_dir.join("sources").join(&doc.name);
@@ -1291,6 +1291,66 @@ pub async fn suggest_labels(
         "provider": provider.name,
         "raw": content,
         "system": system,
+        "label_field": label_field,
+        "label_field_guessed": label_guessed,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FileStatsQuery {
+    #[serde(default)]
+    pub num_ctx: Option<u32>,
+}
+
+/// `GET /api/imports/{source_id}/file-stats?num_ctx=8192` — deterministic
+/// file length/structure analysis for the Pre-Processing card (card 2):
+/// chars/rows/label vocabulary + context-fit against the provider window.
+pub async fn file_stats(
+    AxumState(state): AxumState<AppState>,
+    AxumPath(source_id): AxumPath<String>,
+    axum::extract::Query(q): axum::extract::Query<FileStatsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let doc = state.storage.get_source_doc(&source_id)?;
+    let root: Value = serde_json::from_str(&doc.content).unwrap_or(Value::Null);
+    let rows = collect_rows(&root);
+    let mapping = load_mapping(&state, &source_id);
+    let mapped_label = mapping
+        .as_ref()
+        .and_then(|m| m.label.clone())
+        .filter(|s| !s.is_empty());
+    let guessed = mapped_label.is_none();
+    let label_field = mapped_label.or_else(|| guess_label_field(&root));
+    let mut label_stats = Value::Null;
+    if let Some(lf) = &label_field {
+        let mut vals = Vec::new();
+        collect_field_values(&root, lf, &mut vals);
+        let mut counts: std::collections::HashMap<String, usize> = Default::default();
+        for v in &vals {
+            *counts.entry(v.trim().to_string()).or_insert(0) += 1;
+        }
+        let distinct = counts.len();
+        let mut top: Vec<(String, usize)> = counts.into_iter().collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1));
+        top.truncate(10);
+        label_stats = json!({
+            "field": lf,
+            "distinct": distinct,
+            "top": top.into_iter().map(|(v, c)| json!({ "value": v, "count": c })).collect::<Vec<_>>(),
+        });
+    }
+    let pcfg = crate::pipeline_config::PipelineConfig::load(&state.data_dir);
+    let num_ctx = q.num_ctx.unwrap_or(8192);
+    let cf = crate::pipeline_config::context_fit(&doc.content, num_ctx, &pcfg);
+    Ok(Json(json!({
+        "file": doc.name,
+        "bytes": doc.size,
+        "chars": doc.content.chars().count(),
+        "rows": rows.len(),
+        "label_field": label_field,
+        "label_field_guessed": guessed,
+        "label_stats": label_stats,
+        "context_fit": cf,
+        "sample_char_budget": pcfg.sample_char_budget(),
     })))
 }
 
@@ -1601,7 +1661,7 @@ pub async fn check_vocabulary(
         "matched": matched,
         "missing_from_suggestions": missing,
         "unknown_in_suggestions": unknown,
-        "sampled_rows": 0,
+        "sampled_rows": collect_rows(&root).len(),
     })))
 }
 

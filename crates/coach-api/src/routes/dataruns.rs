@@ -233,12 +233,14 @@ fn extract_structured_import(content: &str, dataset_id: &str, label_map: &Value)
         CoreError::InvalidQuery(format!("source is not valid JSON: {e}"))
     })?;
     let fallback_label = |code: &str, class: &str| -> String {
-        // Optional per-code label overrides from stage config.
+        // Optional per-code label overrides from stage config. Labels stay
+        // VERBATIM (trimmed, case-sensitive) — consistent with the verbatim
+        // vocabulary diff in check-vocabulary (M8): case is semantic.
         label_map
             .get(code)
             .and_then(|v| v.as_str())
-            .map(|s| kebab(s))
-            .unwrap_or_else(|| kebab(class))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| class.trim().to_string())
     };
 
     let mut items: Vec<DataItem> = Vec::new();

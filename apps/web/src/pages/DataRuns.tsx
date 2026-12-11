@@ -513,6 +513,7 @@ type RunConfig = {
   generatedExamples: string;
   lastSuggestSystem: string;
   lastSuggestRaw: string;
+  fileAnalysis: string;
 };
 
 const DEFAULT_CONFIG: RunConfig = {
@@ -537,6 +538,7 @@ const DEFAULT_CONFIG: RunConfig = {
   generatedExamples: "",
   lastSuggestSystem: "",
   lastSuggestRaw: "",
+  fileAnalysis: "",
   labelPrompt: "",
   strictLabels: true,
   aiLimit: 0,
@@ -963,6 +965,11 @@ export default function DataRuns() {
   }, []);
   useEffect(() => {
     loadMapping(cfg.sourceId);
+    setLabelProposals([]);
+    setVocabCheck(null);
+    setRawProposal("");
+    setLabelFieldGuessed(false);
+    setMapEvidence(null);
   }, [cfg.sourceId, loadMapping]);
 
   // Prompt Library (Data → Prompt Library, scope=user): Select-Liste in der
@@ -989,6 +996,7 @@ export default function DataRuns() {
   // until edited) plus a backup for Revert.
   const [mappingBackup, setMappingBackup] = useState<{ text: string; label: string; spans: string; passthrough: string; referenceFields: string } | null>(null);
   const [mapEvidence, setMapEvidence] = useState<Record<string, unknown> | null>(null);
+  const [labelFieldGuessed, setLabelFieldGuessed] = useState(false);
   const [mapLlmBusy, setMapLlmBusy] = useState(false);
   const [suggestedFields, setSuggestedFields] = useState<Set<string>>(new Set());
   const [suggestBusy, setSuggestBusy] = useState(false);
@@ -1058,6 +1066,22 @@ export default function DataRuns() {
 
   // M6: optional whole-file LLM analysis for the Pre-Processing card.
   const [fileAnalysis, setFileAnalysis] = useState<{ summary: string; chunks: number } | null>(null);
+  const [fileStats, setFileStats] = useState<{
+    file: string; bytes: number; chars: number; rows: number;
+    label_field: string | null; label_field_guessed: boolean;
+    label_stats: null | { field: string; distinct: number; top: Array<{ value: string; count: number }> };
+    context_fit: { fits: boolean; recommend_chunking: boolean; est_tokens: number; budget_chars: number; num_ctx: number };
+    sample_char_budget: number;
+  } | null>(null);
+  useEffect(() => {
+    if (!cfg.sourceId) { setFileStats(null); return; }
+    const prov = providers.find((p) => p.id === cfg.providerId) as { num_ctx?: number } | undefined;
+    const numCtx = prov?.num_ctx ?? 8192;
+    fetch(`/api/imports/${cfg.sourceId}/file-stats?num_ctx=${numCtx}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => setFileStats(d))
+      .catch(() => setFileStats(null));
+  }, [cfg.sourceId, cfg.providerId, providers]);
   const [fileAnalysisBusy, setFileAnalysisBusy] = useState(false);
   const analyzeFile = async () => {
     if (!cfg.sourceId || !cfg.providerId || fileAnalysisBusy) return;
@@ -1070,7 +1094,9 @@ export default function DataRuns() {
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const d = await res.json();
-      setFileAnalysis({ summary: String(d.summary ?? ""), chunks: Number(d.chunks ?? 0) });
+      const summary = String(d.summary ?? "");
+      setFileAnalysis({ summary, chunks: Number(d.chunks ?? 0) });
+      updateAndPersist("fileAnalysis", summary);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1101,6 +1127,12 @@ export default function DataRuns() {
       body: JSON.stringify(payload),
     });
     setMappingNote(res.ok ? "Mapping saved — applies to all runs of this source." : `Saving failed (${res.status}).`);
+    if (res.ok) {
+      setLabelProposals([]);
+      setVocabCheck(null);
+      setRawProposal("");
+      setLabelFieldGuessed(false);
+    }
   };
 
   // How the label vocabulary is chosen: deterministic (inferred from the
@@ -1150,7 +1182,7 @@ export default function DataRuns() {
             target_component: cfg.targetComponent,
             label_field: mapping.label || "",
             text_field: mapping.text || "",
-            reference_fields: mapping.passthrough.split(",").map((s) => s.trim()).filter(Boolean),
+            reference_fields: mapping.referenceFields.split(",").map((s) => s.trim()).filter(Boolean),
             // Effektiver Modus: single_label, wenn das Ziel nicht textcat ist —
             // nur so versteht das LLM denselben Zustand wie der Annotator.
             target_mode: isMultiLabel(cfg) ? "multi_label" : "single_label",
@@ -1163,6 +1195,7 @@ export default function DataRuns() {
         throw new Error(detail?.detail || detail?.error || `HTTP ${res.status}`);
       }
       const data = await res.json();
+      setLabelFieldGuessed(Boolean(data.label_field_guessed));
       setLabelProposals(Array.isArray(data.labels) ? data.labels : []);
       setRawProposal(typeof data.raw === "string" ? data.raw : "");
       setRenderedSystem(typeof data.system === "string" ? data.system : "");
@@ -1605,7 +1638,7 @@ export default function DataRuns() {
       const stepKeys: Array<keyof RunConfig | string> = [
         "sourceId", "chunkStrategy", "chunkMaxChars", "chunkOverlap", "chunkLabel",
         "exampleTypes", "providerId", "aiLabels", "aiLimit", "reviewRequired", "reviewPerType",
-        "generatedExamples", "lastSuggestSystem", "lastSuggestRaw",
+        "generatedExamples", "lastSuggestSystem", "lastSuggestRaw", "fileAnalysis",
       ];
       void stepKeys;
       try {
@@ -2412,6 +2445,22 @@ export default function DataRuns() {
             <>
             <>
               <div className="config-panel" style={{ marginTop: 6 }}>
+                <b>File length analysis (deterministic)</b>
+                {fileStats ? (
+                  <p className="stat-label" style={{ marginTop: 2 }}>
+                    {fileStats.file}: {fileStats.chars.toLocaleString()} chars ({fileStats.bytes.toLocaleString()} B) · {fileStats.rows} rows ·
+                    est. {fileStats.context_fit.est_tokens.toLocaleString()} tokens vs num_ctx {fileStats.context_fit.num_ctx} →{" "}
+                    {fileStats.context_fit.fits ? "fits into context" : "does NOT fit — chunking recommended"} ·
+                    label field: {fileStats.label_field ?? "none"}
+                    {fileStats.label_field_guessed ? " (guessed — set mapping in section 4!)" : ""} ·{" "}
+                    {fileStats.label_stats?.distinct ?? 0} distinct label values
+                    {fileStats.label_stats ? ` (top: ${fileStats.label_stats.top.slice(0, 5).map((t) => `${t.value}×${t.count}`).join(", ")})` : ""}
+                  </p>
+                ) : (
+                  <p className="stat-label" style={{ marginTop: 2 }}>Select a source to see deterministic file stats.</p>
+                )}
+              </div>
+              <div className="config-panel" style={{ marginTop: 6 }}>
                 <b>LLM file analysis</b>
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   Optional: the LLM reads the whole source file (chunked when it exceeds the
@@ -2428,12 +2477,12 @@ export default function DataRuns() {
                     {fileAnalysisBusy ? "LLM analyzing…" : "Analyze file (LLM)"}
                   </button>
                 </div>
-                {fileAnalysis && (
+                {(fileAnalysis ?? (cfg.fileAnalysis ? { summary: cfg.fileAnalysis, chunks: 0 } : null)) && (
                   <details style={{ marginTop: 6 }} open>
                     <summary style={{ cursor: "pointer", fontSize: 12 }}>
-                      <b>File analysis ({fileAnalysis.chunks} chunks)</b>
+                      <b>File analysis ({fileAnalysis?.chunks ?? 0} chunks{fileAnalysis ? "" : ", restored"})</b>
                     </summary>
-                    <CodeEditor value={fileAnalysis.summary} onChange={() => {}} rows={12} minHeight={180} />
+                    <CodeEditor value={(fileAnalysis ?? { summary: cfg.fileAnalysis, chunks: 0 }).summary} onChange={() => {}} rows={12} minHeight={180} />
                   </details>
                 )}
               </div>
@@ -2739,6 +2788,90 @@ export default function DataRuns() {
                 </label>
               </div>
               <div className="config-panel" style={{ marginTop: 8 }}>
+                <h4 className="card-section-title" style={{ margin: 0 }}>Field mapping</h4>
+                <p className="stat-label" style={{ marginTop: 2 }}>
+                  Defines which source fields take the text, label and spans roles. The
+                  roles follow the target schema from section 3: for text
+                  classification (textcat) the label field is central; for
+                  NER/SpanCat additionally the spans field.
+                </p>
+                <div className="field-row" style={{ marginTop: 6, flexWrap: "wrap", gap: 8 }}>
+                  <input
+                    className={`input${suggestedFields.has("text") ? " is-suggested" : ""}`}
+                    style={{ width: 220 }}
+                    placeholder="Text field (e.g. sentence)"
+                    value={mapping.text}
+                    onChange={(e) => { setSuggestedFields((prev) => { const n = new Set(prev); n.delete("text"); return n; }); setMapping({ ...mapping, text: e.target.value }); }}
+                  />
+                  <input
+                    className={`input${suggestedFields.has("label") ? " is-suggested" : ""}`}
+                    style={{ width: 220 }}
+                    placeholder="Label field (optional)"
+                    value={mapping.label}
+                    onChange={(e) => { setSuggestedFields((prev) => { const n = new Set(prev); n.delete("label"); return n; }); setMapping({ ...mapping, label: e.target.value }); }}
+                  />
+                  {(cfg.targetComponent === "ner" || cfg.targetComponent === "spancat" || !cfg.targetComponent) && (
+                    <input
+                      className="input"
+                      style={{ width: 220 }}
+                      placeholder="Spans field (optional, [start,end,label])"
+                      value={mapping.spans}
+                      onChange={(e) => setMapping({ ...mapping, spans: e.target.value })}
+                    />
+                  )}
+                  <input
+                    className="input"
+                    style={{ width: 240 }}
+                    placeholder="Passthrough fields (comma-separated)"
+                    value={mapping.passthrough}
+                    onChange={(e) => setMapping({ ...mapping, passthrough: e.target.value })}
+                  />
+                  <input
+                    className="input"
+                    style={{ width: 240 }}
+                    placeholder="Reference fields (comma-separated, e.g. parent, category)"
+                    value={mapping.referenceFields}
+                    onChange={(e) => setMapping({ ...mapping, referenceFields: e.target.value })}
+                  />
+                  <button
+                    className="button"
+                    onClick={() => void suggestMapping()}
+                    disabled={suggestBusy || !cfg.sourceId}
+                    title="Runs a heuristic over the source sample and fills text/label fields"
+                  >
+                    {suggestBusy ? "Suggesting…" : "Suggest mapping"}
+                  </button>
+                  <button
+                    className="button"
+                    onClick={() => void suggestMappingLlm()}
+                    disabled={mapLlmBusy || !cfg.sourceId || !cfg.providerId}
+                    title="LLM analyzes the whole source file (chunked when too large) and proposes the field mapping with evidence"
+                  >
+                    {mapLlmBusy ? "LLM analyzing…" : "Suggest mapping (LLM)"}
+                  </button>
+                  {mappingBackup && (
+                    <button className="button button-ghost" onClick={revertMapping} title="Restore the mapping from before the suggestion">
+                      Revert
+                    </button>
+                  )}
+                  <button className="button button-primary" onClick={() => void saveMapping()}>
+                    Save mapping
+                  </button>
+                </div>
+                {mappingNote && <p className="stat-label" style={{ marginTop: 4 }}>{mappingNote}</p>}
+                {mapEvidence && (
+                  <details style={{ marginTop: 4 }}>
+                    <summary style={{ cursor: "pointer", fontSize: 12 }}><b>LLM schema evidence (object keys, distinct counts, samples)</b></summary>
+                    <CodeEditor
+                      value={JSON.stringify(mapEvidence, null, 2)}
+                      onChange={() => {}}
+                      rows={10}
+                      minHeight={140}
+                    />
+                  </details>
+                )}
+              </div>
+              <div className="config-panel" style={{ marginTop: 8 }}>
                 <b style={{ fontSize: 13 }}>
                   Label strategy <HelpBubble helpId="pipeline.labels" />
                 </b>
@@ -2748,6 +2881,11 @@ export default function DataRuns() {
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   How the label vocabulary is determined — derived deterministically from the imported dataset, entered manually, or proposed by the LLM from the source sample.
                 </p>
+                {labelFieldGuessed && (
+                  <p className="stat-label" style={{ marginTop: 2, color: "var(--color-warning)" }}>
+                    Label field was guessed heuristically — set the field mapping above to be certain.
+                  </p>
+                )}
                 <div className="field-row" style={{ flexWrap: "wrap", gap: 8, marginTop: 6 }}>
                   <select
                     className="select"
@@ -3071,90 +3209,6 @@ export default function DataRuns() {
                       onRefineRaw={refineFromChat}
                     />
                   </div>
-                )}
-              </div>
-              <div className="config-panel" style={{ marginTop: 8 }}>
-                <h4 className="card-section-title" style={{ margin: 0 }}>Field mapping</h4>
-                <p className="stat-label" style={{ marginTop: 2 }}>
-                  Defines which source fields take the text, label and spans roles. The
-                  roles follow the target schema from section 3: for text
-                  classification (textcat) the label field is central; for
-                  NER/SpanCat additionally the spans field.
-                </p>
-                <div className="field-row" style={{ marginTop: 6, flexWrap: "wrap", gap: 8 }}>
-                  <input
-                    className={`input${suggestedFields.has("text") ? " is-suggested" : ""}`}
-                    style={{ width: 220 }}
-                    placeholder="Text field (e.g. sentence)"
-                    value={mapping.text}
-                    onChange={(e) => { setSuggestedFields((prev) => { const n = new Set(prev); n.delete("text"); return n; }); setMapping({ ...mapping, text: e.target.value }); }}
-                  />
-                  <input
-                    className={`input${suggestedFields.has("label") ? " is-suggested" : ""}`}
-                    style={{ width: 220 }}
-                    placeholder="Label field (optional)"
-                    value={mapping.label}
-                    onChange={(e) => { setSuggestedFields((prev) => { const n = new Set(prev); n.delete("label"); return n; }); setMapping({ ...mapping, label: e.target.value }); }}
-                  />
-                  {(cfg.targetComponent === "ner" || cfg.targetComponent === "spancat" || !cfg.targetComponent) && (
-                    <input
-                      className="input"
-                      style={{ width: 220 }}
-                      placeholder="Spans field (optional, [start,end,label])"
-                      value={mapping.spans}
-                      onChange={(e) => setMapping({ ...mapping, spans: e.target.value })}
-                    />
-                  )}
-                  <input
-                    className="input"
-                    style={{ width: 240 }}
-                    placeholder="Passthrough fields (comma-separated)"
-                    value={mapping.passthrough}
-                    onChange={(e) => setMapping({ ...mapping, passthrough: e.target.value })}
-                  />
-                  <input
-                    className="input"
-                    style={{ width: 240 }}
-                    placeholder="Reference fields (comma-separated, e.g. parent, category)"
-                    value={mapping.referenceFields}
-                    onChange={(e) => setMapping({ ...mapping, referenceFields: e.target.value })}
-                  />
-                  <button
-                    className="button"
-                    onClick={() => void suggestMapping()}
-                    disabled={suggestBusy || !cfg.sourceId}
-                    title="Runs a heuristic over the source sample and fills text/label fields"
-                  >
-                    {suggestBusy ? "Suggesting…" : "Suggest mapping"}
-                  </button>
-                  <button
-                    className="button"
-                    onClick={() => void suggestMappingLlm()}
-                    disabled={mapLlmBusy || !cfg.sourceId || !cfg.providerId}
-                    title="LLM analyzes the whole source file (chunked when too large) and proposes the field mapping with evidence"
-                  >
-                    {mapLlmBusy ? "LLM analyzing…" : "Suggest mapping (LLM)"}
-                  </button>
-                  {mappingBackup && (
-                    <button className="button button-ghost" onClick={revertMapping} title="Restore the mapping from before the suggestion">
-                      Revert
-                    </button>
-                  )}
-                  <button className="button button-primary" onClick={() => void saveMapping()}>
-                    Save mapping
-                  </button>
-                </div>
-                {mappingNote && <p className="stat-label" style={{ marginTop: 4 }}>{mappingNote}</p>}
-                {mapEvidence && (
-                  <details style={{ marginTop: 4 }}>
-                    <summary style={{ cursor: "pointer", fontSize: 12 }}><b>LLM schema evidence (object keys, distinct counts, samples)</b></summary>
-                    <CodeEditor
-                      value={JSON.stringify(mapEvidence, null, 2)}
-                      onChange={() => {}}
-                      rows={10}
-                      minHeight={140}
-                    />
-                  </details>
                 )}
               </div>
               <div className="config-panel" style={{ marginTop: 8 }}>
