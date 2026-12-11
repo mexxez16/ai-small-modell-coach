@@ -33,6 +33,10 @@ pub struct FieldMapping {
     /// Field paths copied verbatim into export records.
     #[serde(default)]
     pub passthrough: Vec<String>,
+    /// Reference/context fields (e.g. parent/category) — explicit only,
+    /// never guessed by heuristics in the precision path.
+    #[serde(default)]
+    pub reference_fields: Vec<String>,
 }
 
 pub fn mapping_path(state: &AppState, source_id: &str) -> std::path::PathBuf {
@@ -860,9 +864,165 @@ fn default_mode() -> String {
     "generate".into()
 }
 
+/// Collect row objects from any JSON shape: a flat array, `{"rows": [...]}`,
+/// or a dict-of-objects (BFO-style `"entities": {"E00": {...}, ...}`) — the
+/// largest sub-object whose values are all objects wins. This lets the LLM see
+/// the real records instead of a tiny excerpt.
+fn collect_rows(root: &Value) -> Vec<Value> {
+    match root {
+        Value::Array(items) => items.iter().filter(|r| r.is_object()).cloned().collect(),
+        Value::Object(map) => {
+            if let Some(rows) = map.get("rows").and_then(|r| r.as_array()) {
+                return rows.iter().filter(|r| r.is_object()).cloned().collect();
+            }
+            // largest dict-of-objects below the top level
+            let mut best: Vec<Value> = Vec::new();
+            for v in map.values() {
+                if let Value::Object(inner) = v {
+                    if !inner.is_empty() && inner.values().all(|x| x.is_object()) {
+                        let rows: Vec<Value> = inner.values().cloned().collect();
+                        if rows.len() > best.len() {
+                            best = rows;
+                        }
+                    }
+                }
+            }
+            best
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Strategic excerpt spanning the whole file: first 40%, middle 20%, last 40%
+/// of the char budget — a truncated view still covers head and tail.
+fn excerpt_strategic(content: &str, budget: usize) -> String {
+    if content.len() <= budget {
+        return content.to_string();
+    }
+    let first = budget * 2 / 5;
+    let middle = budget / 5;
+    let last = budget - first - middle;
+    let tail_start = content.len().saturating_sub(last);
+    let mid_start = content.len() / 2 - middle / 2;
+    format!(
+        "{}﻿\n…[truncated middle]…\n{}﻿\n…[truncated middle]…\n{}",
+        &content[..first],
+        &content[mid_start..mid_start + middle],
+        &content[tail_start..]
+    )
+}
+
+/// Per-key evidence for the LLM mapping suggestion: distinct count + samples.
+fn schema_evidence(root: &Value) -> Value {
+    let mut counts: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
+        Default::default();
+    collect_label_candidates(root, &mut counts);
+    let mut keys: Vec<Value> = counts
+        .into_iter()
+        .map(|(k, vals)| {
+            let mut samples: Vec<String> = vals.iter().take(6).cloned().collect();
+            samples.sort();
+            json!({ "key": k, "distinct": vals.len(), "samples": samples })
+        })
+        .collect();
+    keys.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
+    json!({ "keys": keys })
+}
+
+/// Schema block for suggest-labels. The label field comes from the stored
+/// mapping (authoritative); the heuristic guess is only a fallback and is
+/// flagged. Label values are listed VERBATIM (case-sensitive) with a full
+/// histogram, cap raised to 2000 so realistic vocabularies are complete.
+/// Reference fields come only from the explicit mapping/context — never
+/// auto-guessed.
+fn build_schema_block(
+    root: &Value,
+    mapping: Option<&FieldMapping>,
+    context_refs: &[String],
+    num_ctx: u32,
+    cfg: &crate::pipeline_config::PipelineConfig,
+) -> (String, Option<String>, bool) {
+    let mut schema = String::new();
+    if root.is_null() {
+        return (schema, None, false);
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    collect_object_keys(root, &mut keys);
+    let key_list = keys.iter().take(30).cloned().collect::<Vec<_>>().join(", ");
+    schema.push_str("\n\nSource schema (object keys, exact spelling):\n");
+    schema.push_str(&key_list);
+
+    let mapped = mapping
+        .and_then(|m| m.label.clone())
+        .filter(|s| !s.is_empty());
+    let (label_field, guessed) = match mapped {
+        Some(f) => (Some(f), false),
+        None => (guess_label_field(root), true),
+    };
+    if let Some(lf) = &label_field {
+        let mut vals = Vec::new();
+        collect_field_values(root, lf, &mut vals);
+        vals.sort();
+        vals.dedup();
+        let total_vals = vals.len();
+        let cap = cfg.label_value_cap(num_ctx).max(2000);
+        let mut hist: std::collections::HashMap<String, usize> = Default::default();
+        let mut all = Vec::new();
+        collect_field_values(root, lf, &mut all);
+        for v in &all {
+            *hist.entry(v.trim().to_string()).or_insert(0) += 1;
+        }
+        let shown: Vec<String> = vals.iter().take(cap).cloned().collect();
+        let count_note = if total_vals <= cap {
+            format!("{total_vals} distinct values (ALL shown)")
+        } else {
+            format!("first {} of {total_vals} distinct values shown", shown.len())
+        };
+        schema.push_str(&format!(
+            "\n\nLabel field: \"{lf}\" — {count_note}. Use these names VERBATIM (case-sensitive) — never rename, lowercase, or paraphrase:\n{}",
+            shown
+                .iter()
+                .map(|v| format!("{}  (×{})", v, hist.get(v).copied().unwrap_or(0)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    if guessed {
+        schema.push_str("\n\nWARNING: the label field above was GUESSED heuristically (no mapping stored for this source). Set the field mapping explicitly to be certain.");
+    }
+    // Reference/context fields: explicit only (mapping.reference_fields ∪ context).
+    let mut refs: Vec<String> = Vec::new();
+    if let Some(m) = mapping {
+        refs.extend(m.reference_fields.iter().cloned());
+    }
+    refs.extend(context_refs.iter().cloned());
+    refs.retain(|s| !s.is_empty());
+    refs.sort();
+    refs.dedup();
+    for rf in refs {
+        let mut vals = Vec::new();
+        collect_field_values(root, &rf, &mut vals);
+        if vals.is_empty() {
+            continue;
+        }
+        vals.sort();
+        vals.dedup();
+        let shown: Vec<String> = vals.iter().take(20).cloned().collect();
+        schema.push_str(&format!(
+            "\n\nReference/context field: \"{rf}\" — values: {} (context for multi-label hierarchy only; never propose these as labels unless they also occur in the label field)",
+            shown.join(", ")
+        ));
+    }
+    (schema, label_field, guessed)
+}
+
 /// `POST /api/imports/{source_id}/suggest-labels` — LLM proposals for the
 /// label vocabulary, aware of the pipeline context (target schema, example
 /// types, mapping) and an optional free user prompt.
+///
+/// The LLM sees the whole file when it fits the budget; otherwise the rows
+/// are split into batches (chunking) and label sets are merged (map-reduce),
+/// plus a complete deterministic value histogram of the label field.
 pub async fn suggest_labels(
     AxumState(state): AxumState<AppState>,
     AxumPath(source_id): AxumPath<String>,
@@ -872,25 +1032,41 @@ pub async fn suggest_labels(
 
     let doc = state.storage.get_source_doc(&source_id)?;
     let mapping = load_mapping(&state, &source_id);
-    let all_rows = sample_rows(&doc.content, usize::MAX);
+    let provider = state
+        .provider_store
+        .get(&body.provider_id)
+        .ok_or_else(|| {
+            coach_core::CoreError::InvalidQuery(format!("unknown provider {}", body.provider_id))
+        })?;
+    let cfg = crate::pipeline_config::PipelineConfig::load(&state.data_dir);
+    let root: Value = serde_json::from_str(&doc.content).unwrap_or(Value::Null);
+    let all_rows = collect_rows(&root);
     let total_items = all_rows.len();
-    // Include as many items as fit the context budget (all when small).
-    let sample_char_budget =
-        crate::pipeline_config::PipelineConfig::load(&state.data_dir).sample_char_budget();
-    // Stratified sample: spread across the file (first/middle/last thirds plus
-    // evenly spaced picks) so sorted files don't hide whole label regions.
+    // Inclusion budget: sample budget, but at least half the context window —
+    // the LLM should see as much of the file as the model can hold.
+    let include_budget = cfg
+        .sample_char_budget()
+        .max((provider.num_ctx as f64 * crate::pipeline_config::CHARS_PER_TOKEN * cfg.preprocessing.context_safety_factor * 0.5) as usize);
+    // Stratified sample across the whole file (so sorted files don't hide
+    // whole label regions); ALL rows when they fit the budget.
     let mut rows: Vec<Value> = Vec::new();
     let mut used = 0usize;
     if !all_rows.is_empty() {
         let n = all_rows.len();
-        let mut idx: Vec<usize> = (0..n).step_by((n / 24).max(1)).collect();
-        if idx.last() != Some(&(n - 1)) {
-            idx.push(n - 1);
-        }
+        let total_chars: usize = all_rows.iter().map(|r| serde_json::to_string(r).map(|s| s.len()).unwrap_or(0)).sum();
+        let idx: Vec<usize> = if total_chars <= include_budget {
+            (0..n).collect()
+        } else {
+            let mut idx: Vec<usize> = (0..n).step_by((n / 24).max(1)).collect();
+            if idx.last() != Some(&(n - 1)) {
+                idx.push(n - 1);
+            }
+            idx
+        };
         for i in idx {
             let r = &all_rows[i];
             let s = serde_json::to_string(r).unwrap_or_default();
-            if !rows.is_empty() && used + s.len() > sample_char_budget {
+            if !rows.is_empty() && used + s.len() > include_budget {
                 break;
             }
             used += s.len();
@@ -899,68 +1075,14 @@ pub async fn suggest_labels(
     }
     let included_items = rows.len();
 
-    // Schema-Awareness-Block: Feldnamen, Label-Feld + Beispielwerte — aus der
-    // GESETZTEN Quelle (kein LLM, kein BFO-Hardcoding). Das Modell bekommt
-    // dieselbe Feldsemantik, die der deterministische Checker nutzt.
-    // Provider context window drives the schema-block label cap.
-    let mut provider_num_ctx: u32 = crate::providers::default_num_ctx_pub();
-
-    let provider = state
-        .provider_store
-        .get(&body.provider_id)
-        .ok_or_else(|| {
-            coach_core::CoreError::InvalidQuery(format!("unknown provider {}", body.provider_id))
-        })?;
-    provider_num_ctx = provider.num_ctx;
-    let root: Value = serde_json::from_str(&doc.content).unwrap_or(Value::Null);
-    let mut schema = String::new();
-    if !root.is_null() {
-        let mut keys = std::collections::BTreeSet::new();
-        collect_object_keys(&root, &mut keys);
-        let key_list = keys
-            .iter()
-            .take(30)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
-        schema.push_str("\n\nSource schema (object keys, exact spelling):\n");
-        schema.push_str(&key_list);
-        let label_field = mapping.as_ref().and_then(|m| m.label.clone());
-        if let Some(lf) = label_field.filter(|s| !s.is_empty()) {
-            let mut vals = Vec::new();
-            collect_field_values(&root, &lf, &mut vals);
-            vals.sort();
-            vals.dedup();
-            let total_vals = vals.len();
-            let cap = crate::pipeline_config::PipelineConfig::load(&state.data_dir)
-                .label_value_cap(provider_num_ctx);
-            let shown: Vec<String> = vals.iter().take(cap).cloned().collect();
-            let count_note = if total_vals <= cap {
-                format!("{total_vals} distinct values (all shown)")
-            } else {
-                format!("first {} of {total_vals} distinct values shown", shown.len())
-            };
-            schema.push_str(&format!(
-                "\n\nLabel field: \"{lf}\" — {count_note} (EXACT spelling, use these names verbatim, never rename or paraphrase):\n{}",
-                shown.join("\n")
-            ));
-        }
-        for cf in ["category", "parent", "parent_class", "category_name", "class_name"] {
-            let mut vals = Vec::new();
-            collect_field_values(&root, cf, &mut vals);
-            if !vals.is_empty() {
-                vals.sort();
-                vals.dedup();
-                let shown: Vec<String> = vals.iter().take(8).cloned().collect();
-                schema.push_str(&format!(
-                    "\n\nReference/context field: \"{cf}\" — values: {} (include these as ADDITIONAL labels when the target mode is multi_label)",
-                    shown.join(", ")
-                ));
-                break;
-            }
-        }
-    }
-
+    let context_refs: Vec<String> = body
+        .context
+        .get("reference_fields")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let (schema, _label_field, _guessed) =
+        build_schema_block(&root, mapping.as_ref(), &context_refs, provider.num_ctx, &cfg);
 
     let source_path = state.data_dir.join("sources").join(&doc.name);
     let source_path_s = source_path.display().to_string();
@@ -985,8 +1107,6 @@ pub async fn suggest_labels(
         "builtin-suggest-labels",
         crate::routes::assistant::SUGGEST_LABELS_SYSTEM.to_string(),
     );
-    // Compat: overrides written before {settings}/{output_format} existed get
-    // the rendered blocks appended, so they still take effect.
     let has_settings = raw_system.contains("{settings}");
     let has_output = raw_system.contains("{output_format}");
     let values: Vec<(&str, String)> = vec![
@@ -1002,7 +1122,7 @@ pub async fn suggest_labels(
         ("label_field", mapping.as_ref().and_then(|m| m.label.clone()).unwrap_or_default()),
         ("text_field", mapping.as_ref().map(|m| m.text.clone()).unwrap_or_default()),
         ("spans_field", mapping.as_ref().and_then(|m| m.spans.clone()).unwrap_or_default()),
-        ("reference_fields", body.context.get("reference_fields").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default()),
+        ("reference_fields", context_refs.join(", ")),
         ("chunk_count", body.context.get("chunk_count").and_then(|v| v.as_u64()).map(|n| n.to_string()).unwrap_or_default()),
         ("chunks_dir", body.context.get("chunks_dir").and_then(|v| v.as_str()).unwrap_or("").to_string()),
         ("expertise", {
@@ -1024,27 +1144,23 @@ pub async fn suggest_labels(
     ];
     let mut system = render_prompt(&raw_system, &values);
     if !has_settings {
-        system.push_str("
-
-## Run settings
-");
+        system.push_str("\n\n## Run settings\n");
         system.push_str(&settings);
     }
     if !has_output {
-        system.push_str("
-
-## Output format
-");
+        system.push_str("\n\n## Output format\n");
         system.push_str(&out_fmt);
     }
     let sample_text = if rows.is_empty() {
-        // Nested documents without flat rows: give the LLM a raw excerpt so
-        // it can still reason about the label space.
+        // Nested documents without flat rows: strategic excerpt spanning the
+        // whole file up to the include budget (NOT a tiny fixed excerpt).
         format!(
-            "Source file: {} ({})\nNot a flat table format. Excerpt:\n{}",
+            "Source file: {} ({})\nNot a flat table format. Content excerpt ({} of {} chars, spans head/middle/tail):\n{}",
             doc.name,
             source_path.display(),
-            truncate_text(&doc.content, 2500)
+            include_budget.min(doc.content.chars().count()),
+            doc.content.chars().count(),
+            excerpt_strategic(&doc.content, include_budget)
         )
     } else {
         let lines: Vec<String> = rows
@@ -1069,8 +1185,6 @@ pub async fn suggest_labels(
         format!("{user_items}\n\nAdditional instruction from the user:\n{user_prompt}")
     };
 
-    // Route through the shared provider call: Vibe providers run via the
-    // CLI, OpenAI-compatible ones via HTTP — same as the assistant chat.
     let messages = vec![
         json!({ "role": "system", "content": system }),
         json!({ "role": "user", "content": user }),
@@ -1082,6 +1196,44 @@ pub async fn suggest_labels(
         content = crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
         if let Some(parsed) = extract_json(&content) {
             all_labels.push(normalize_label_proposals(&parsed));
+        }
+    }
+
+    // Map-reduce over the rows that did NOT fit into the main prompt
+    // (chunking): one call per batch, union-merged into the proposals.
+    let mut batch_labels: Vec<Value> = Vec::new();
+    if !all_rows.is_empty() {
+        let total_chars: usize = all_rows.iter().map(|r| serde_json::to_string(r).map(|s| s.len()).unwrap_or(0)).sum();
+        if total_chars > include_budget {
+            let batch_size = (include_budget / 2).max(2000);
+            let mut batches: Vec<Vec<Value>> = Vec::new();
+            let mut cur: Vec<Value> = Vec::new();
+            let mut cur_chars = 0usize;
+            for r in &all_rows {
+                let n = serde_json::to_string(r).map(|s| s.len()).unwrap_or(0);
+                if !cur.is_empty() && cur_chars + n > batch_size {
+                    batches.push(std::mem::take(&mut cur));
+                    cur_chars = 0;
+                }
+                cur_chars += n;
+                cur.push(r.clone());
+            }
+            if !cur.is_empty() {
+                batches.push(cur);
+            }
+            let batch_sys = "You are a Machine Learning Engineer. Below are rows from a data file. List every DISTINCT label value you observe in the label field of these rows. Respond ONLY with JSON: {\"labels\": [{\"label\": \"…\", \"description\": \"…\"}]} using the exact verbatim spelling.";
+            for batch in batches.into_iter().take(6) {
+                let lines = batch.iter().map(|r| format!("- {}", serde_json::to_string(r).unwrap_or_default())).collect::<Vec<_>>().join("\n");
+                let bmessages = vec![
+                    json!({ "role": "system", "content": batch_sys }),
+                    json!({ "role": "user", "content": format!("Rows:\n{lines}") }),
+                ];
+                if let Ok(bcontent) = crate::routes::assistant::call_model_once(&state, &provider, &bmessages).await {
+                    if let Some(parsed) = extract_json(&bcontent) {
+                        batch_labels.extend(normalize_label_proposals(&parsed));
+                    }
+                }
+            }
         }
     }
     if all_labels.is_empty() {
@@ -1113,17 +1265,173 @@ pub async fn suggest_labels(
         out.sort_by(|a, b| a["label"].as_str().cmp(&b["label"].as_str()));
         out
     };
+    // Union-merge batch (chunk) labels: rare labels must survive even if the
+    // majority merge would drop them.
+    let batch_calls = if batch_labels.is_empty() { 0 } else { 1 };
+    let mut merged = labels;
+    {
+        let mut seen: std::collections::BTreeSet<String> = merged
+            .iter()
+            .filter_map(|l| l.get("label").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+        for l in batch_labels {
+            let name = l.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if !name.is_empty() && seen.insert(name.clone()) {
+                merged.push(l);
+            }
+        }
+        merged.sort_by(|a, b| a["label"].as_str().cmp(&b["label"].as_str()));
+    }
     Ok(Json(json!({
-        "labels": labels,
+        "labels": merged,
         "calls": calls,
+        "batch_calls": batch_calls,
         "sampled_rows": rows.len(),
+        "total_rows": total_items,
         "provider": provider.name,
-        // Full model answer (post-parse) so the UI can show and edit the
-        // original proposal instead of only the normalized labels.
         "raw": content,
-        // The fully rendered system prompt (all placeholders replaced) so the
-        // UI can show exactly what was sent to the model.
         "system": system,
+    })))
+}
+
+/// `POST /api/imports/{source_id}/suggest-mapping-llm` — M1: the LLM analyzes
+/// the source file (full content when it fits, strategic head/middle/tail
+/// excerpt plus deterministic schema evidence otherwise) and proposes a field
+/// mapping with per-field evidence. The user edits and saves it via PUT mapping.
+#[derive(Debug, Deserialize)]
+pub struct SuggestMappingLlmRequest {
+    pub provider_id: String,
+    #[serde(default)]
+    pub instruction: String,
+}
+
+pub async fn suggest_mapping_llm(
+    AxumState(state): AxumState<AppState>,
+    AxumPath(source_id): AxumPath<String>,
+    Json(body): Json<SuggestMappingLlmRequest>,
+) -> Result<Json<Value>, ApiError> {
+    use crate::routes::api::extract_json;
+    let doc = state.storage.get_source_doc(&source_id)?;
+    let provider = state
+        .provider_store
+        .get(&body.provider_id)
+        .ok_or_else(|| {
+            coach_core::CoreError::InvalidQuery(format!("unknown provider {}", body.provider_id))
+        })?;
+    let root: Value = serde_json::from_str(&doc.content).unwrap_or(Value::Null);
+    let evidence = schema_evidence(&root);
+    let rows = collect_rows(&root);
+    let budget = 60_000usize;
+    let excerpt = excerpt_strategic(&doc.content, budget);
+    let system = "You are a Machine Learning Engineer preparing a data import. Analyze the source file below and propose a FIELD MAPPING: which field holds the item text, which holds the class label (if any), which holds span annotations, which fields to pass through, and which are reference/context fields (hierarchy like parent/category). Choose EXACT field names from the schema evidence. Respond ONLY with JSON: {\"mapping\": {\"text\": \"…\", \"label\": \"…\"|null, \"spans\": \"…\"|null, \"spans_key\": \"…\"|null, \"passthrough\": [...], \"reference_fields\": [...]}, \"notes\": \"…\"}. label=null when the data has no label field. reference_fields carry hierarchy/context — never the item text.".to_string();
+    let user = format!(
+        "File: {} ({} chars, {} row objects).\n\nSchema evidence (object keys with distinct counts and sample values):\n{}\n\nContent excerpt ({} of {} chars):\n{}\n\nAdditional instruction:\n{}",
+        doc.name,
+        doc.content.chars().count(),
+        rows.len(),
+        serde_json::to_string_pretty(&evidence).unwrap_or_default(),
+        excerpt.chars().count(),
+        doc.content.chars().count(),
+        excerpt,
+        body.instruction
+    );
+    let messages = vec![
+        json!({ "role": "system", "content": system }),
+        json!({ "role": "user", "content": user }),
+    ];
+    let content = crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
+    let parsed = extract_json(&content);
+    Ok(Json(json!({
+        "raw": content,
+        "system": system,
+        "mapping": parsed.as_ref().and_then(|p| p.get("mapping").cloned()).unwrap_or(Value::Null),
+        "notes": parsed.as_ref().and_then(|p| p.get("notes").cloned()).unwrap_or(Value::Null),
+        "evidence": evidence,
+        "rows": rows.len(),
+    })))
+}
+
+/// `POST /api/imports/{source_id}/analyze-file` — M6: optional LLM analysis of
+/// the whole file in Pre-Processing. The file is chunked (~8k chars, max 8
+/// chunks), each chunk summarized, then a reduce call produces the overall
+/// analysis. Map-reduce so the LLM sees the whole file even when it exceeds
+/// the context window.
+#[derive(Debug, Deserialize)]
+pub struct AnalyzeFileRequest {
+    pub provider_id: String,
+}
+
+pub async fn analyze_file(
+    AxumState(state): AxumState<AppState>,
+    AxumPath(source_id): AxumPath<String>,
+    Json(body): Json<AnalyzeFileRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let doc = state.storage.get_source_doc(&source_id)?;
+    let provider = state
+        .provider_store
+        .get(&body.provider_id)
+        .ok_or_else(|| {
+            coach_core::CoreError::InvalidQuery(format!("unknown provider {}", body.provider_id))
+        })?;
+    let rows = {
+        let root: Value = serde_json::from_str(&doc.content).unwrap_or(Value::Null);
+        collect_rows(&root)
+    };
+    // Chunk: rows when present, else plain char chunks.
+    let chunks: Vec<String> = if !rows.is_empty() {
+        let mut out: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for r in &rows {
+            let line = format!("- {}", serde_json::to_string(r).unwrap_or_default());
+            if cur.len() + line.len() > 8000 && !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur.push_str(&line);
+            cur.push('\n');
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    } else {
+        let text = &doc.content;
+        let mut out: Vec<String> = Vec::new();
+        let mut start = 0usize;
+        while start < text.len() && out.len() < 8 {
+            let end = (start + 8000).min(text.len());
+            out.push(text[start..end].to_string());
+            start = end;
+        }
+        out
+    };
+    let chunk_sys = "You are a data analyst. Summarize this chunk of a data file in 3-6 bullet points: structure, fields, value patterns, candidate label fields, quirks. Plain text, no JSON.";
+    let mut summaries: Vec<String> = Vec::new();
+    for chunk in chunks.iter().take(8) {
+        let messages = vec![
+            json!({ "role": "system", "content": chunk_sys }),
+            json!({ "role": "user", "content": chunk.clone() }),
+        ];
+        if let Ok(text) = crate::routes::assistant::call_model_once(&state, &provider, &messages).await {
+            summaries.push(text);
+        }
+    }
+    let reduce_sys = "You are a data analyst. Below are per-chunk summaries of ONE data file. Produce the overall file analysis: format, schema (fields + roles), label vocabulary candidates with counts, hierarchy/reference fields, data-quality issues, and a recommended field mapping. Plain text with short sections.";
+    let reduce_user = summaries
+        .iter()
+        .enumerate()
+        .map(|(i, s)| format!("--- chunk {i} ---\n{s}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let messages = vec![
+        json!({ "role": "system", "content": reduce_sys }),
+        json!({ "role": "user", "content": reduce_user }),
+    ];
+    let summary = crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
+    Ok(Json(json!({
+        "summary": summary,
+        "chunks": chunks.len(),
+        "chunk_summaries": summaries,
+        "system": reduce_sys,
     })))
 }
 
@@ -1160,17 +1468,6 @@ fn collect_field_values(root: &Value, field: &str, out: &mut Vec<String>) {
         }
         _ => {}
     }
-}
-
-/// Label normalization identical to the annotator (api.rs): lowercase,
-/// spaces AND dashes → underscores (canonical snake_case). Applied to BOTH
-/// sides of the diff so naming style ("Object Aggregate", "object-aggregate"
-/// vs object_aggregate) never causes a false mismatch.
-fn normalize_label(s: &str) -> String {
-    s.trim()
-        .to_lowercase()
-        .replace(' ', "_")
-        .replace('-', "_")
 }
 
 /// All object keys in the document tree (schema hint for the LLM prompt).
@@ -1261,21 +1558,23 @@ pub async fn check_vocabulary(
 
     let mut found = Vec::new();
     collect_field_values(&root, &field, &mut found);
+    // M8: verbatim, case-sensitive comparison — case carries semantics in
+    // most languages, so NO lowercasing/underscore normalization here.
     let mut seen = std::collections::BTreeSet::new();
     let mut vocabulary: Vec<String> = Vec::new();
     for v in found {
-        let norm = normalize_label(&v);
-        if norm.is_empty() || !seen.insert(norm.clone()) {
+        let verbatim = v.trim().to_string();
+        if verbatim.is_empty() || !seen.insert(verbatim.clone()) {
             continue;
         }
-        vocabulary.push(norm);
+        vocabulary.push(verbatim);
     }
     vocabulary.sort();
 
     let model_labels: Vec<String> = body
         .labels
         .iter()
-        .map(|l| normalize_label(l))
+        .map(|l| l.trim().to_string())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -1464,6 +1763,7 @@ mod tests {
             spans: None,
             spans_key: None,
             passthrough: passthrough.iter().map(|s| s.to_string()).collect(),
+            reference_fields: Vec::new(),
         }
     }
 
@@ -1516,6 +1816,68 @@ mod tests {
         assert!(example_type_rule("negative").contains("MUST be []"));
         assert!(example_type_rule("contrastive").contains("vs"));
         assert!(example_type_rule("relation").contains("predicate"));
+    }
+
+    #[test]
+    fn collect_rows_handles_dict_of_objects() {
+        let bfo = json!({"metadata": {"x": 1}, "entities": {"E00": {"bfo_class": "Entity"}, "E01": {"bfo_class": "Process"}}, "note": "text"});
+        let rows = collect_rows(&bfo);
+        assert_eq!(rows.len(), 2);
+        let flat = json!([{"a": 1}, {"a": 2}]);
+        assert_eq!(collect_rows(&flat).len(), 2);
+        let wrapped = json!({"rows": [{"a": 1}]});
+        assert_eq!(collect_rows(&wrapped).len(), 1);
+    }
+
+    #[test]
+    fn excerpt_strategic_spans_whole_file() {
+        let big = "x".repeat(100_000);
+        let ex = excerpt_strategic(&big, 10_000);
+        assert!(ex.len() <= 10_000 + 100);
+        assert!(ex.contains("truncated middle"));
+        let small = "short";
+        assert_eq!(excerpt_strategic(small, 10_000), "short");
+    }
+
+    #[test]
+    fn schema_block_lists_all_label_values_verbatim_with_histogram() {
+        let root = json!({"entities": {
+            "E00": {"bfo_class": "Entity", "category": "root"},
+            "E01": {"bfo_class": "Process", "category": "occurrent"},
+            "E02": {"bfo_class": "Entity", "category": "root"}
+        }});
+        let cfg = crate::pipeline_config::PipelineConfig::default();
+        let m = mapping("text", Some("bfo_class"), vec![]);
+        let (schema, field, guessed) = build_schema_block(&root, Some(&m), &[], 8192, &cfg);
+        assert_eq!(field.as_deref(), Some("bfo_class"));
+        assert!(!guessed);
+        assert!(schema.contains("Entity  (×2)"));
+        assert!(schema.contains("Process  (×1)"));
+        // verbatim, case-sensitive instruction present
+        assert!(schema.contains("VERBATIM (case-sensitive)"));
+        // no auto-detected reference field (category not in mapping)
+        assert!(!schema.contains("Reference/context field"));
+    }
+
+    #[test]
+    fn schema_block_reference_fields_only_when_explicit() {
+        let root = json!({"entities": {"E00": {"bfo_class": "Entity", "category": "root"}}});
+        let cfg = crate::pipeline_config::PipelineConfig::default();
+        let mut m = mapping("text", Some("bfo_class"), vec![]);
+        m.reference_fields = vec!["category".into()];
+        let (schema, _, _) = build_schema_block(&root, Some(&m), &[], 8192, &cfg);
+        assert!(schema.contains("Reference/context field: \"category\""));
+        assert!(schema.contains("root"));
+    }
+
+    #[test]
+    fn schema_block_flags_guessed_label_field() {
+        let root = json!([{"sentence": "same text", "cls": "x"}, {"sentence": "same text", "cls": "y"}, {"sentence": "same text", "cls": "z"}]);
+        let cfg = crate::pipeline_config::PipelineConfig::default();
+        let (schema, field, guessed) = build_schema_block(&root, None, &[], 8192, &cfg);
+        assert!(guessed);
+        assert_eq!(field.as_deref(), Some("cls"));
+        assert!(schema.contains("GUESSED heuristically"));
     }
 
     #[test]

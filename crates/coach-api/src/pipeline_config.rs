@@ -60,7 +60,7 @@ pub const CHARS_PER_TOKEN: f64 = 4.0;
 /// Average label length used when deriving the label-value cap.
 pub const AVG_LABEL_CHARS: usize = 20;
 /// Share of the prompt budget reserved for the label-value list.
-pub const LABEL_LIST_BUDGET_SHARE: f64 = 0.25;
+pub const LABEL_LIST_BUDGET_SHARE: f64 = 0.5;
 
 impl PipelineConfig {
     pub fn load(data_dir: &std::path::Path) -> Self {
@@ -79,7 +79,7 @@ impl PipelineConfig {
         }
         let budget_chars = num_ctx as f64 * CHARS_PER_TOKEN * self.preprocessing.context_safety_factor;
         let label_budget = budget_chars * LABEL_LIST_BUDGET_SHARE;
-        (label_budget / AVG_LABEL_CHARS as f64).floor().max(50.0) as usize
+        (label_budget / AVG_LABEL_CHARS as f64).floor().max(500.0) as usize
     }
 
     pub fn sample_char_budget(&self) -> usize {

@@ -39,6 +39,17 @@ visualizer in a single app, driven from a built-in AI chat and terminal.
 - **AI annotation** — model candidates (`/api/model-candidates`) and
   annotation steps that suggest items, which only become data through the
   review workflow.
+- **Mapping suggestion (LLM) + whole-file visibility** — `Suggest mapping
+  (LLM)` analyzes the entire source file (chunked + map-reduce when it exceeds
+  the context window) and proposes text/label/spans/passthrough/reference
+  fields with per-key evidence; the mapping stays editable and is stored per
+  source (`data/mappings/{id}.json`) and is the single authority for field
+  semantics — no heuristics in the precision path. An optional "Analyze file
+  (LLM)" in Pre-Processing summarizes schema, label candidates and a
+  recommended mapping. Label suggestions see the complete label vocabulary
+  (verbatim, case-sensitive, with a value histogram); when rows don't fit the
+  context they are chunked into batches and merged. Vocabulary diffing
+  (`check-vocabulary`) compares verbatim — case is semantic, no case folding.
 
 ### Security: assistant sandbox
 

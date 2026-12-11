@@ -497,6 +497,7 @@ mod tests {
                 spans: Some("marks".into()),
                 spans_key: None,
                 passthrough: vec![],
+                reference_fields: vec![],
             },
             "ds-test",
         )

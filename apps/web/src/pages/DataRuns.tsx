@@ -937,11 +937,12 @@ export default function DataRuns() {
   const [actionNote, setActionNote] = useState("");
 
   // Import field mapping (step 1): which source field acts as text/label.
-  const [mapping, setMapping] = useState<{ text: string; label: string; spans: string; passthrough: string }>({
+  const [mapping, setMapping] = useState<{ text: string; label: string; spans: string; passthrough: string; referenceFields: string }>({
     text: "",
     label: "",
     spans: "",
     passthrough: "",
+    referenceFields: "",
   });
   const [mappingNote, setMappingNote] = useState("");
 
@@ -955,6 +956,7 @@ export default function DataRuns() {
           label: m?.label ?? "",
           spans: m?.spans ?? m?.roles?.spans ?? "",
           passthrough: (m?.passthrough ?? []).join(", "),
+          referenceFields: (m?.reference_fields ?? []).join(", "),
         });
       })
       .catch(() => {});
@@ -985,7 +987,9 @@ export default function DataRuns() {
 
   // Suggest mapping: fields the heuristic filled in (marked with .is-suggested
   // until edited) plus a backup for Revert.
-  const [mappingBackup, setMappingBackup] = useState<{ text: string; label: string; spans: string; passthrough: string } | null>(null);
+  const [mappingBackup, setMappingBackup] = useState<{ text: string; label: string; spans: string; passthrough: string; referenceFields: string } | null>(null);
+  const [mapEvidence, setMapEvidence] = useState<Record<string, unknown> | null>(null);
+  const [mapLlmBusy, setMapLlmBusy] = useState(false);
   const [suggestedFields, setSuggestedFields] = useState<Set<string>>(new Set());
   const [suggestBusy, setSuggestBusy] = useState(false);
 
@@ -1016,6 +1020,64 @@ export default function DataRuns() {
     }
   };
 
+  // M1: LLM-based mapping suggestion — analyzes the whole file (chunked when
+  // too large) and proposes text/label/spans/passthrough/reference_fields.
+  const suggestMappingLlm = async () => {
+    if (!cfg.sourceId || !cfg.providerId || mapLlmBusy) return;
+    setMapLlmBusy(true);
+    try {
+      const res = await fetch(`/api/imports/${cfg.sourceId}/suggest-mapping-llm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider_id: cfg.providerId, instruction: "" }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const d = await res.json();
+      const m = d.mapping ?? {};
+      setMappingBackup({ ...mapping });
+      setMapping((prev) => ({
+        ...prev,
+        text: m.text ?? prev.text,
+        label: m.label ?? "",
+        spans: m.spans ?? "",
+        passthrough: Array.isArray(m.passthrough) ? m.passthrough.join(", ") : prev.passthrough,
+        referenceFields: Array.isArray(m.reference_fields) ? m.reference_fields.join(", ") : prev.referenceFields,
+      }));
+      setMapEvidence((d.evidence as Record<string, unknown> | null) ?? null);
+      setMappingNote(
+        d.notes
+          ? `LLM mapping suggestion applied (${d.rows ?? "?"} rows analyzed) — review before saving. ${typeof d.notes === "string" ? d.notes : ""}`
+          : "LLM mapping suggestion applied — review before saving.",
+      );
+    } catch (e) {
+      setMappingNote(`LLM mapping suggestion failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setMapLlmBusy(false);
+    }
+  };
+
+  // M6: optional whole-file LLM analysis for the Pre-Processing card.
+  const [fileAnalysis, setFileAnalysis] = useState<{ summary: string; chunks: number } | null>(null);
+  const [fileAnalysisBusy, setFileAnalysisBusy] = useState(false);
+  const analyzeFile = async () => {
+    if (!cfg.sourceId || !cfg.providerId || fileAnalysisBusy) return;
+    setFileAnalysisBusy(true);
+    try {
+      const res = await fetch(`/api/imports/${cfg.sourceId}/analyze-file`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider_id: cfg.providerId }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const d = await res.json();
+      setFileAnalysis({ summary: String(d.summary ?? ""), chunks: Number(d.chunks ?? 0) });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setFileAnalysisBusy(false);
+    }
+  };
+
   const revertMapping = () => {
     if (!mappingBackup) return;
     setMapping(mappingBackup);
@@ -1031,6 +1093,7 @@ export default function DataRuns() {
       label: mapping.label.trim() || null,
       spans: mapping.spans.trim() || null,
       passthrough: mapping.passthrough.split(",").map((s) => s.trim()).filter(Boolean),
+      reference_fields: mapping.referenceFields.split(",").map((s) => s.trim()).filter(Boolean),
     };
     const res = await fetch(`/api/imports/${cfg.sourceId}/mapping`, {
       method: "PUT",
@@ -2349,6 +2412,32 @@ export default function DataRuns() {
             <>
             <>
               <div className="config-panel" style={{ marginTop: 6 }}>
+                <b>LLM file analysis</b>
+                <p className="stat-label" style={{ marginTop: 2 }}>
+                  Optional: the LLM reads the whole source file (chunked when it exceeds the
+                  context window, then map-reduce) and summarizes schema, label candidates and
+                  a recommended mapping. Purely informational — the mapping in section 1 stays
+                  the authority.
+                </p>
+                <div className="field-row" style={{ gap: 8, marginTop: 6 }}>
+                  <button
+                    className="button"
+                    disabled={fileAnalysisBusy || !cfg.sourceId || !cfg.providerId}
+                    onClick={() => void analyzeFile()}
+                  >
+                    {fileAnalysisBusy ? "LLM analyzing…" : "Analyze file (LLM)"}
+                  </button>
+                </div>
+                {fileAnalysis && (
+                  <details style={{ marginTop: 6 }} open>
+                    <summary style={{ cursor: "pointer", fontSize: 12 }}>
+                      <b>File analysis ({fileAnalysis.chunks} chunks)</b>
+                    </summary>
+                    <CodeEditor value={fileAnalysis.summary} onChange={() => {}} rows={12} minHeight={180} />
+                  </details>
+                )}
+              </div>
+              <div className="config-panel" style={{ marginTop: 6 }}>
                 <b>Pre-Processing-Optionen</b>
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   Deterministic transformations before chunking. Only runs when the run has a current source file (step 1).
@@ -3023,6 +3112,13 @@ export default function DataRuns() {
                     value={mapping.passthrough}
                     onChange={(e) => setMapping({ ...mapping, passthrough: e.target.value })}
                   />
+                  <input
+                    className="input"
+                    style={{ width: 240 }}
+                    placeholder="Reference fields (comma-separated, e.g. parent, category)"
+                    value={mapping.referenceFields}
+                    onChange={(e) => setMapping({ ...mapping, referenceFields: e.target.value })}
+                  />
                   <button
                     className="button"
                     onClick={() => void suggestMapping()}
@@ -3030,6 +3126,14 @@ export default function DataRuns() {
                     title="Runs a heuristic over the source sample and fills text/label fields"
                   >
                     {suggestBusy ? "Suggesting…" : "Suggest mapping"}
+                  </button>
+                  <button
+                    className="button"
+                    onClick={() => void suggestMappingLlm()}
+                    disabled={mapLlmBusy || !cfg.sourceId || !cfg.providerId}
+                    title="LLM analyzes the whole source file (chunked when too large) and proposes the field mapping with evidence"
+                  >
+                    {mapLlmBusy ? "LLM analyzing…" : "Suggest mapping (LLM)"}
                   </button>
                   {mappingBackup && (
                     <button className="button button-ghost" onClick={revertMapping} title="Restore the mapping from before the suggestion">
@@ -3041,6 +3145,17 @@ export default function DataRuns() {
                   </button>
                 </div>
                 {mappingNote && <p className="stat-label" style={{ marginTop: 4 }}>{mappingNote}</p>}
+                {mapEvidence && (
+                  <details style={{ marginTop: 4 }}>
+                    <summary style={{ cursor: "pointer", fontSize: 12 }}><b>LLM schema evidence (object keys, distinct counts, samples)</b></summary>
+                    <CodeEditor
+                      value={JSON.stringify(mapEvidence, null, 2)}
+                      onChange={() => {}}
+                      rows={10}
+                      minHeight={140}
+                    />
+                  </details>
+                )}
               </div>
               <div className="config-panel" style={{ marginTop: 8 }}>
                 <h4 className="card-section-title" style={{ margin: 0 }}>
