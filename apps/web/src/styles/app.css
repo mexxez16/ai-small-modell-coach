@@ -963,8 +963,17 @@ a:hover {
   flex: 0 0 auto;
 }
 
-.dash-stage-dot.is-done {
+.dash-stage-dot.is-done,
+.dash-stage-dot.is-ok {
   background: var(--color-success);
+}
+
+.dash-stage-dot.is-warn {
+  background: var(--color-warning);
+}
+
+.dash-stage-dot.is-error {
+  background: var(--color-danger);
 }
 
 .dash-chips {

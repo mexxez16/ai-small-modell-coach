@@ -563,6 +563,66 @@ type VocabCheckResult = {
 };
 
 
+type StageHealth = { level: "ok" | "warn" | "error" | "neutral"; reason: string };
+
+/** Config health of one pipeline stage, shown as the colored stage dot:
+ *  error = settings wrong, execution breaks at this stage;
+ *  warn  = runs, but may break or produce faulty results;
+ *  ok    = settings correct, correct results expected. */
+function stageHealth(stage: DataRunStage): StageHealth {
+  const c = stage.config ?? {};
+  const str = (k: string) => (typeof c[k] === "string" ? (c[k] as string) : "");
+  const num = (k: string, dflt: number) => {
+    const raw = c[k];
+    if (raw === undefined || raw === null || raw === "") return dflt;
+    const v = Number(raw);
+    return Number.isFinite(v) ? v : dflt;
+  };
+  switch (stage.kind) {
+    case "structured_import":
+    case "ssot_import":
+      if (!str("source_id"))
+        return { level: "error", reason: "No source selected — stage fails (needs source_id)." };
+      return { level: "ok", reason: "Source selected for import." };
+    case "chunk": {
+      if (!str("source_id"))
+        return { level: "error", reason: "No source selected — stage fails (needs source_id)." };
+      const maxChars = num("max_chars", 600);
+      const overlap = num("overlap", 0);
+      const minLen = num("min_len", 0);
+      const maxLen = num("max_len", 0);
+      if (overlap > 0 && overlap >= maxChars)
+        return { level: "warn", reason: `overlap (${overlap}) >= max_chars (${maxChars}) — chunks fully overlap; dedup drops most of them.` };
+      if (minLen > 0 && maxLen > 0 && minLen > maxLen)
+        return { level: "warn", reason: `min_len (${minLen}) > max_len (${maxLen}) — every item fails the length gate; dataset stays empty.` };
+      return { level: "ok", reason: "Pre-processing config valid." };
+    }
+    case "ai_annotate": {
+      if (!str("provider_id"))
+        return { level: "error", reason: "No LLM provider selected — stage fails (needs provider_id)." };
+      const labels = Array.isArray(c.labels)
+        ? (c.labels as unknown[]).filter((l) => typeof l === "string" && (l as string).trim())
+        : [];
+      const strict = c.strict_labels === undefined ? true : Boolean(c.strict_labels);
+      if (labels.length === 0 && strict)
+        return { level: "warn", reason: "No labels but strict vocabulary ON — every unknown LLM label discards its item." };
+      const kinds = Array.isArray(c.kinds) ? c.kinds : [];
+      if (kinds.length === 0)
+        return { level: "warn", reason: "No example types selected — nothing to annotate." };
+      return { level: "ok", reason: "Provider, labels and example types set." };
+    }
+    case "export": {
+      const schema = c.target_schema as Record<string, unknown> | undefined;
+      const heads = Array.isArray(c.heads) ? c.heads : [];
+      if (!schema?.component && heads.length === 0)
+        return { level: "warn", reason: "No target schema and no export heads — export would be empty." };
+      return { level: "ok", reason: "Export config valid." };
+    }
+    default:
+      return { level: "neutral", reason: "Unknown stage kind." };
+  }
+}
+
 function stagesFromConfig(c: RunConfig): DataRunStage[] {
   const stages: DataRunStage[] = [];
   if (c.sourceId) {
@@ -2105,13 +2165,27 @@ export default function DataRuns() {
                     const done = Boolean(
                       (detail.results as Record<string, unknown> | undefined)?.[`stage_${i}_${s.kind}`],
                     );
+                    const h = stageHealth(s);
+                    const dotCls =
+                      h.level === "error" ? "is-error"
+                      : h.level === "warn" ? "is-warn"
+                      : h.level === "ok" ? "is-ok"
+                      : "";
                     return (
                       <div key={`${s.kind}-${i}`} className="dash-stage-row">
-                        <span className={`dash-stage-dot ${done ? "is-done" : ""}`} />
+                        <span
+                          className={`dash-stage-dot ${dotCls}`}
+                          title={`${h.reason}${done ? " · executed successfully" : ""}`}
+                        />
                         {STAGE_LABELS[s.kind] ?? s.kind}
                       </div>
                     );
                   })}
+                  <div className="dash-stage-row" style={{ color: "var(--color-text-faint)", fontSize: 11, marginTop: 4 }}>
+                    <span className="dash-stage-dot is-ok" /> correct
+                    <span className="dash-stage-dot is-warn" style={{ marginLeft: 10 }} /> suboptimal
+                    <span className="dash-stage-dot is-error" style={{ marginLeft: 10 }} /> breaks here
+                  </div>
                 </div>
                 <div className="dash-cell">
                   <div className="dash-cell-title">Items</div>
