@@ -40,6 +40,30 @@ visualizer in a single app, driven from a built-in AI chat and terminal.
   annotation steps that suggest items, which only become data through the
   review workflow.
 
+### Security: assistant sandbox
+
+- **In-app assistant sandbox** — when the assistant uses a *local agent CLI*
+  provider (Mistral Vibe today; further CLI agents are covered automatically via
+  their provider kind), the agent subprocess is spawned inside
+  [strands-agents/box](https://github.com/strands-agents/box) under a
+  **default-deny Dogwood policy** (`sandbox/policy.dw`, rendered at runtime):
+  the app code is mounted **read-only** (the agent cannot change code), only the
+  data directory is writable, the network is limited to the configured LLM
+  provider hosts, and provider credentials are injected outside the agent
+  process.
+- **Prompt-injection hardening** — tool results fed back to the model are
+  labeled UNTRUSTED DATA, and the protocol prompt fixes an instruction
+  hierarchy (system prompt > user messages > tool data). The assistant's tool
+  whitelist stays server-side; writes only ever land as pending proposals that
+  a user accepts explicitly.
+- **Graceful fallback** — if `box` is not installed or the host has no
+  virtualization, the assistant runs unsandboxed (tool whitelist only) and the
+  UI badge shows why (`/api/assistant/status` → `sandbox.mode/reason`).
+  Configure via `data/config/sandbox.json` or env `COACH_SANDBOX_MODE`
+  (`auto`/`on`/`off`), `COACH_BOX_BIN`, `COACH_SANDBOX_POLICY`.
+- The sandbox covers **only the in-app assistant**; CLIs you start yourself in a
+  terminal, the dev server, and training workers are unaffected.
+
 ### Visualization & workflow
 
 - **displaCy in the browser** — `ent`, `dep` and `span` styles rendered by a

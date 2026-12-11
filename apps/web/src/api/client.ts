@@ -358,6 +358,13 @@ export const api = {
       config_steps: Record<string, { present: boolean; bytes: number }>;
       providers_openai_compatible: number;
       docs_mirror_versions: string[];
+      sandbox?: {
+        setting: string;
+        mode: string;
+        reason: string;
+        box_bin: string;
+        policy_path: string;
+      } | null;
     }>("GET", "/api/assistant/status"),
   assistantSpacyStatus: (python?: string) =>
     request<{

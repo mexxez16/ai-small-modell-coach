@@ -42,6 +42,7 @@ export default function Assistant() {
   const [profile, setProfile] = useState<DatasetProfile[] | null>(null);
   const [spacy, setSpacy] = useState<SpacyInfo | null>(null);
   const [mirrorVersions, setMirrorVersions] = useState<string[]>([]);
+  const [sandboxInfo, setSandboxInfo] = useState<{ setting: string; mode: string; reason: string } | null>(null);
   const [docsVersion, setDocsVersion] = useState("v3.8.3");
   const [docQuery, setDocQuery] = useState("");
   const [docHits, setDocHits] = useState<Array<{ file: string; snippet: string }>>([]);
@@ -63,6 +64,7 @@ export default function Assistant() {
       setDefaultOptions(def.providers);
       const st = await api.assistantStatus();
       setMirrorVersions(st.docs_mirror_versions);
+      setSandboxInfo(st.sandbox ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -333,6 +335,26 @@ export default function Assistant() {
             <code>{hit.file}</code>: {hit.snippet}
           </p>
         ))}
+      </div>
+
+      <div className="card">
+        <h3 className="card-title">Security — assistant sandbox</h3>
+        {sandboxInfo ? (
+          <p className="stat-label" style={{ margin: 0 }}>
+            {sandboxInfo.mode === "on" ? (
+              <span className="badge badge-success">Sandbox active</span>
+            ) : (
+              <span className="badge badge-warning">Sandbox off</span>
+            )}{" "}
+            Local agent CLIs used by the in-app assistant (Vibe etc.) run inside
+            strands-agents/box under a default-deny policy: app code read-only, only the
+            data dir writable, network limited to the configured LLM providers, credentials
+            injected outside the agent process.{" "}
+            <span title={sandboxInfo.reason}>({sandboxInfo.reason})</span>
+          </p>
+        ) : (
+          <p className="stat-label">Loading…</p>
+        )}
       </div>
     </div>
   );

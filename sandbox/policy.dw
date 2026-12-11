@@ -1,0 +1,31 @@
+// Dogwood default-deny policy for the IN-APP ASSISTANT agent subprocess
+// (strands-agents/box). Rendered by coach-api (crates/coach-api/src/sandbox.rs):
+//   {workspace_dir}   repo/app checkout — READ-ONLY for the agent (no code changes)
+//   {data_dir}        app data dir — the ONLY writable location (proposals, docs, runs)
+//   {provider_hosts}  LLM provider hosts — the ONLY reachable network destinations
+//
+// Intent (the two guarantees):
+//   1. the agent works only inside the app and cannot change code
+//   2. containment if a prompt injection succeeds: no exec outside the agent CLI,
+//      no writes outside the data dir, no network beyond provider endpoints,
+//      credentials injected by box, never visible inside the agent process
+//
+// NOTE: syntax is validated in the POC (Plan_Assistant_Sandbox_Box, step 1);
+// adjust to the exact Dogwood DSL of the pinned box release there.
+
+default deny
+
+// filesystem: read the workspace, write only the data dir
+allow read  {workspace_dir}
+deny  write {workspace_dir}
+allow write {data_dir}
+
+// exec: only the agent CLI itself (box injects the configured binary path)
+allow exec  agent-cli
+
+// network: only the configured LLM provider hosts (rendered from providers.json)
+allow network {provider_hosts}
+
+// secrets: provider API keys are injected by box at spawn time and are never
+// part of the agent's environment or transcript
+credentials inject

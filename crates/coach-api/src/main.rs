@@ -16,6 +16,8 @@ mod terminal;
 
 mod routes;
 
+mod sandbox;
+
 
 
 use axum::{routing::{delete, get, post, put}, Router};
