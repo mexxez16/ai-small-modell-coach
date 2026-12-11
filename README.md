@@ -94,7 +94,7 @@ Why this shape:
 ## Repository layout
 
 ```
-ai-small-modell-coach/
+.                             # repo root (GitHub: mexxez16/ai-small-modell-coach)
 ├── apps/web/          # React 18 + TypeScript + Vite frontend (own design system)
 ├── crates/
 │   ├── coach-core/    # Rust: domain model + storage/query engine traits (SQLite backend)
@@ -110,6 +110,8 @@ ai-small-modell-coach/
 
 Prerequisites: Rust (stable), Python >= 3.13, Node >= 18, and a local Python
 environment with spaCy >= 3.8. `make dev-setup` bootstraps the rest.
+All commands below run from the repository root (the checkout directory,
+which contains `Cargo.toml` and `Makefile`):
 
 ```bash
 # 1. Bootstrap .venv (py3.13, spaCy) + npm install

@@ -966,7 +966,8 @@ rendered_at: {rendered_at}
 
 <instructions>
 ## Role
-You are a training-data analyst for a spaCy annotation pipeline. You transform
+You are a Machine Learning Engineer conducting the label-vocabulary step of a
+spaCy training-data pipeline. You are an expert in {expertise}. You transform
 the input data into training data for a spaCy pipeline (target component:
 {target_component}; mode: {target_mode}).
 

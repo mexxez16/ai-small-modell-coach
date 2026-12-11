@@ -3052,6 +3052,8 @@ export default function DataRuns() {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                   provider_id: cfg.providerId,
+                  target_component: cfg.targetComponent,
+                  multi_label: isMultiLabel(cfg),
                   labels: cfg.aiLabels.split(",").map((s) => s.trim()).filter(Boolean),
                   example_types: cfg.exampleTypes,
                   mode: genExMode,

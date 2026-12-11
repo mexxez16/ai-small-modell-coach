@@ -354,6 +354,31 @@ fn sample_rows(content: &str, max: usize) -> Vec<Value> {
 /// Describe the LLM's job so it proposes labels that fit the target schema:
 /// the model sees the chosen spaCy component (classification vs. token-level),
 /// the example types it will annotate, and the mapped source fields.
+
+/// Expertise list for the persona, rendered dynamically from the pipeline
+/// pre-selection (target component, mode, example types).
+fn expertise_block(target_component: &str, multi_label: bool, example_types: &[String]) -> String {
+    let mut items: Vec<&str> = vec!["data labeling / annotation", "dataset curation / data engineering"];
+    match target_component {
+        "ner" => items.push("named-entity recognition annotation"),
+        "spancat" => items.push("span annotation"),
+        "textcat" if multi_label => items.push("multi-label text classification (co-occurring labels)"),
+        "textcat" => items.push("single-label text classification"),
+        _ => {}
+    }
+    if example_types.iter().any(|t| t == "negative" || t == "contrastive") {
+        items.push("hard-negative mining / contrastive example selection");
+    }
+    if example_types.iter().any(|t| t == "example") {
+        items.push("few-shot / in-context example selection");
+    }
+    if example_types.iter().any(|t| t == "relation") {
+        items.push("relation extraction (triplets)");
+    }
+    items.push("weak supervision (LLM-generated labels)");
+    items.join(", ")
+}
+
 fn label_context_block(context: &Value, mapping: Option<&FieldMapping>) -> String {
     let target = context
         .get("target_component")
@@ -619,8 +644,9 @@ pub async fn generate_examples(
             coach_core::CoreError::InvalidQuery(format!("unknown provider {}", body.provider_id))
         })?;
     let mode_word = if body.mode == "extract" { "extract the existing" } else { "generate new" };
+    let expertise = expertise_block(&body.target_component, body.multi_label, &body.example_types);
     let system = format!(
-        "You are the example-curation step of a spaCy training-data pipeline. {mode_word} training examples from the source data below.\n\nLabels (use ONLY these; multi-label: assign the FULL applicable set, i.e. every ancestor class from the vocabulary, not just the leaf): {}\nExample types to produce (exactly these): {}\n\nRules:\n- type \"example\": labels = the complete applicable label set (all ancestors up to the root), text taken from or derived from the source.\n- type \"negative\": labels MUST be [] and the text must genuinely not belong to any label.\n- type \"contrastive\": MUST compare two items with different labels (\"A ... vs B ...\"); labels = the positive side's label set.\n- type \"relation\": use \"relation\": {{\"subject\": ..., \"predicate\": ..., \"object\": ...}}.\n- Produce AT LEAST 5 examples per enabled type, balanced across types.\n- Output COMPLETE JSON only — never stop mid-object: {{\"examples\": [...]}}. Completeness over brevity.",
+        "You are a Machine Learning Engineer conducting the example-curation step of a spaCy training-data pipeline. You are an expert in {expertise}. {mode_word} training examples from the source data below.\n\nLabels (use ONLY these; multi-label: assign the FULL applicable set, i.e. every ancestor class from the vocabulary, not just the leaf): {}\nExample types to produce (exactly these): {}\n\nRules:\n- type \"example\": labels = the complete applicable label set (all ancestors up to the root), text taken from or derived from the source.\n- type \"negative\": labels MUST be [] and the text must genuinely not belong to any label.\n- type \"contrastive\": MUST compare two items with different labels (\"A ... vs B ...\"); labels = the positive side's label set.\n- type \"relation\": use \"relation\": {{\"subject\": ..., \"predicate\": ..., \"object\": ...}}.\n- Produce AT LEAST 5 examples per enabled type, balanced across types.\n- Output COMPLETE JSON only — never stop mid-object: {{\"examples\": [...]}}. Completeness over brevity.",
         body.labels.join(", "),
         body.example_types.join(", ")
     );
@@ -652,6 +678,10 @@ pub async fn generate_examples(
 #[derive(Debug, Deserialize)]
 pub struct GenerateExamplesRequest {
     pub provider_id: String,
+    #[serde(default)]
+    pub target_component: String,
+    #[serde(default)]
+    pub multi_label: bool,
     #[serde(default)]
     pub labels: Vec<String>,
     #[serde(default)]
@@ -812,6 +842,19 @@ pub async fn suggest_labels(
         ("reference_fields", body.context.get("reference_fields").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default()),
         ("chunk_count", body.context.get("chunk_count").and_then(|v| v.as_u64()).map(|n| n.to_string()).unwrap_or_default()),
         ("chunks_dir", body.context.get("chunks_dir").and_then(|v| v.as_str()).unwrap_or("").to_string()),
+        ("expertise", {
+            let types: Vec<String> = body
+                .context
+                .get("example_types")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            expertise_block(
+                body.context.get("target_component").and_then(|v| v.as_str()).unwrap_or(""),
+                target_mode == "multi_label",
+                &types,
+            )
+        }),
         ("context", ctx_block),
         ("settings", settings.clone()),
         ("output_format", out_fmt.clone()),
