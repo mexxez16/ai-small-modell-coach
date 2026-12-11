@@ -465,6 +465,130 @@ fn chunk_text(content: &str, strategy: &str, max_chars: usize, overlap: usize) -
     out
 }
 
+/// Config health of one pipeline stage — server-side mirror of the run
+/// dashboard's stage dot (see stageHealth in apps/web DataRuns.tsx):
+/// error = settings wrong, execution breaks at this stage;
+/// warn  = runs, but may break or produce faulty results;
+/// ok    = settings correct; neutral = unknown kind.
+pub fn stage_health(stage: &Value) -> Value {
+    let kind = stage.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let c = stage.get("config").cloned().unwrap_or_else(|| json!({}));
+    let get_str = |k: &str| c.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let get_num = |k: &str, dflt: f64| -> f64 {
+        match c.get(k) {
+            None | Some(Value::Null) => dflt,
+            Some(Value::String(s)) if s.is_empty() => dflt,
+            Some(v) => v.as_f64().unwrap_or(dflt),
+        }
+    };
+    let (level, reason) = match kind {
+        "structured_import" | "ssot_import" => {
+            if get_str("source_id").is_empty() {
+                ("error", "No source selected — stage fails (needs source_id).".to_string())
+            } else {
+                ("ok", "Source selected for import.".to_string())
+            }
+        }
+        "chunk" => {
+            if get_str("source_id").is_empty() {
+                ("error", "No source selected — stage fails (needs source_id).".to_string())
+            } else {
+                let max_chars = get_num("max_chars", 600.0);
+                let overlap = get_num("overlap", 0.0);
+                let min_len = get_num("min_len", 0.0);
+                let max_len = get_num("max_len", 0.0);
+                if overlap > 0.0 && overlap >= max_chars {
+                    ("warn", format!(
+                        "overlap ({overlap}) >= max_chars ({max_chars}) — chunks fully overlap; dedup drops most of them."
+                    ))
+                } else if min_len > 0.0 && max_len > 0.0 && min_len > max_len {
+                    ("warn", format!(
+                        "min_len ({min_len}) > max_len ({max_len}) — every item fails the length gate; dataset stays empty."
+                    ))
+                } else {
+                    ("ok", "Pre-processing config valid.".to_string())
+                }
+            }
+        }
+        "ai_annotate" => {
+            if get_str("provider_id").is_empty() {
+                ("error", "No LLM provider selected — stage fails (needs provider_id).".to_string())
+            } else {
+                let labels = c
+                    .get("labels")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter(|l| l.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false)).count())
+                    .unwrap_or(0);
+                let strict = c.get("strict_labels").and_then(|v| v.as_bool()).unwrap_or(true);
+                if labels == 0 && strict {
+                    ("warn", "No labels but strict vocabulary ON — every unknown LLM label discards its item.".to_string())
+                } else {
+                    let kinds = c.get("kinds").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                    if kinds == 0 {
+                        ("warn", "No example types selected — nothing to annotate.".to_string())
+                    } else {
+                        ("ok", "Provider, labels and example types set.".to_string())
+                    }
+                }
+            }
+        }
+        "export" => {
+            let has_schema = c
+                .get("target_schema")
+                .and_then(|s| s.get("component"))
+                .and_then(|v| v.as_str())
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+            let heads = c.get("heads").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            if !has_schema && heads == 0 {
+                ("warn", "No target schema and no export heads — export would be empty.".to_string())
+            } else {
+                ("ok", "Export config valid.".to_string())
+            }
+        }
+        _ => ("neutral", "Unknown stage kind.".to_string()),
+    };
+    json!({ "level": level, "reason": reason })
+}
+
+/// Per-stage health + execution outcome for one run. Consumed by the
+/// assistant's get_run_status tool so it can see where a pipeline would
+/// break (error), might produce faulty results (warn), or is fine (ok).
+pub fn run_stage_health(run: &DataRun) -> Vec<Value> {
+    let stages = match &run.stages {
+        Value::Array(a) => a,
+        _ => return Vec::new(),
+    };
+    let results = run.results.as_object();
+    let errors: Vec<String> = run
+        .results
+        .get("errors")
+        .and_then(|e| e.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    stages
+        .iter()
+        .enumerate()
+        .map(|(idx, stage)| {
+            let kind = stage.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            let executed = results
+                .map(|r| r.contains_key(format!("stage_{idx}_{kind}").as_str()))
+                .unwrap_or(false);
+            let error = errors
+                .iter()
+                .find(|e| e.starts_with(&format!("stage {idx} (")))
+                .cloned();
+            json!({
+                "index": idx,
+                "kind": kind,
+                "health": stage_health(stage),
+                "executed": executed,
+                "error": error,
+            })
+        })
+        .collect()
+}
+
 /// Execute the run pipeline (`POST /api/data-runs/{id}/execute`). Stages run
 /// in order; each produces items in the run's dataset and per-stage stats in
 /// the run's `results`. Any stage failure aborts with status=failed and the
@@ -1725,5 +1849,83 @@ mod preprocessing_tests {
     fn collapse_single_newlines_to_space() {
         // soft line breaks are preserved; 3+ newlines collapse to a blank line
         assert_eq!(collapse_ws("eins\nzwei\n\n\ndrei"), "eins\nzwei\n\ndrei");
+    }
+}
+
+#[cfg(test)]
+mod stage_health_tests {
+    use super::*;
+
+    fn stage(kind: &str, config: Value) -> Value {
+        json!({ "kind": kind, "config": config })
+    }
+
+    #[test]
+    fn missing_source_is_error() {
+        let h = stage_health(&stage("structured_import", json!({})));
+        assert_eq!(h["level"], "error");
+        let h = stage_health(&stage("chunk", json!({ "source_id": "s1" })));
+        assert_eq!(h["level"], "ok");
+    }
+
+    #[test]
+    fn chunk_overlap_and_length_gates_warn() {
+        let h = stage_health(&stage("chunk", json!({ "source_id": "s1", "max_chars": 100, "overlap": 100 })));
+        assert_eq!(h["level"], "warn");
+        assert!(h["reason"].as_str().unwrap().contains("overlap"));
+        let h = stage_health(&stage("chunk", json!({ "source_id": "s1", "min_len": 500, "max_len": 100 })));
+        assert_eq!(h["level"], "warn");
+        assert!(h["reason"].as_str().unwrap().contains("min_len"));
+    }
+
+    #[test]
+    fn ai_annotate_needs_provider_and_labels() {
+        let h = stage_health(&stage("ai_annotate", json!({})));
+        assert_eq!(h["level"], "error");
+        let h = stage_health(&stage("ai_annotate", json!({ "provider_id": "p1", "labels": [], "strict_labels": true, "kinds": ["example"] })));
+        assert_eq!(h["level"], "warn");
+        let h = stage_health(&stage("ai_annotate", json!({ "provider_id": "p1", "labels": ["a"], "kinds": ["example"] })));
+        assert_eq!(h["level"], "ok");
+        let h = stage_health(&stage("ai_annotate", json!({ "provider_id": "p1", "labels": ["a"], "kinds": [] })));
+        assert_eq!(h["level"], "warn");
+    }
+
+    #[test]
+    fn export_without_schema_or_heads_warns() {
+        let h = stage_health(&stage("export", json!({})));
+        assert_eq!(h["level"], "warn");
+        let h = stage_health(&stage("export", json!({ "target_schema": { "component": "textcat" } })));
+        assert_eq!(h["level"], "ok");
+        let h = stage_health(&stage("export", json!({ "heads": [{ "name": "type" }] })));
+        assert_eq!(h["level"], "ok");
+    }
+
+    #[test]
+    fn run_stage_health_marks_executed_and_error() {
+        let run = DataRun {
+            id: "r1".into(),
+            session_id: None,
+            name: "demo".into(),
+            status: "failed".into(),
+            stages: json!([
+                { "kind": "structured_import", "config": { "source_id": "s1" } },
+                { "kind": "chunk", "config": {} }
+            ]),
+            dataset_id: None,
+            version: 1,
+            results: json!({
+                "stage_0_structured_import": { "added": 3 },
+                "errors": ["stage 1 (chunk): chunk needs source_id"]
+            }),
+            created_at: now(),
+            updated_at: now(),
+        };
+        let hs = run_stage_health(&run);
+        assert_eq!(hs.len(), 2);
+        assert_eq!(hs[0]["health"]["level"], "ok");
+        assert_eq!(hs[0]["executed"], true);
+        assert_eq!(hs[1]["health"]["level"], "error");
+        assert_eq!(hs[1]["executed"], false);
+        assert!(hs[1]["error"].as_str().unwrap().contains("chunk needs source_id"));
     }
 }

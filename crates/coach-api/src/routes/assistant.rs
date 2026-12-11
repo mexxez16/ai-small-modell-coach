@@ -439,9 +439,23 @@ fn app_status_core(state: &AppState) -> Value {
 fn run_status_core(state: &AppState) -> Value {
     let sessions = state.storage.list_sessions().unwrap_or_default();
     let runs = state.storage.list_runs(None).unwrap_or_default();
+    let data_runs = state.storage.list_data_runs(None).unwrap_or_default();
     json!({
         "sessions": sessions.iter().map(|s| json!({"id": s.id, "name": s.name, "status": s.status})).collect::<Vec<_>>(),
         "runs": runs.iter().map(|r| json!({"id": r.id, "name": r.name, "status": format!("{:?}", r.status), "model": r.model, "dataset_id": r.dataset_id})).collect::<Vec<_>>(),
+        "stage_health_legend": {
+            "ok": "stage config correct — correct results expected",
+            "warn": "stage runs, but may break or produce faulty results (see reason)",
+            "error": "stage config wrong — execution breaks at this stage (see reason)",
+            "neutral": "unknown stage kind",
+        },
+        "data_runs": data_runs.iter().map(|r| json!({
+            "id": r.id,
+            "name": r.name,
+            "status": r.status,
+            "dataset_id": r.dataset_id,
+            "stages": crate::routes::dataruns::run_stage_health(r),
+        })).collect::<Vec<_>>(),
     })
 }
 
