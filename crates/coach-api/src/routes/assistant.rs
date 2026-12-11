@@ -860,7 +860,7 @@ async fn call_vibe_once(
         .stdin(std::process::Stdio::null());
     let output = match command.output().await {
         Ok(o) => o,
-        Err(e) if use_sandbox => {
+        Err(_e) if use_sandbox => {
             // box could not be spawned (e.g. vanished between probe and spawn):
             // fall back to the direct call once, unchanged behavior.
             let mut c = tokio::process::Command::new(&inner[0]);
