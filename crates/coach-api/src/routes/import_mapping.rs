@@ -751,7 +751,9 @@ fn salvage_examples(raw: &str) -> Vec<Value> {
 /// Strategy against hallucination/truncation: one focused LLM call PER enabled
 /// example type (small JSON per call), no hard minimum in the prompt, forced
 /// `type` per example, partial-parse salvage of truncated output, and one
-/// targeted retry per type that still yielded zero examples.
+/// targeted retry per type that still yielded zero examples. Rows fit the
+/// context budget → ONE call sees the whole file (large API models); rows
+/// exceed it → map-reduce chunking via chunk_rows, merged + deduped below.
 pub async fn generate_examples(
     AxumState(state): AxumState<AppState>,
     AxumPath(source_id): AxumPath<String>,
@@ -776,8 +778,11 @@ pub async fn generate_examples(
     } else {
         body.labels.join(", ")
     };
-    // The LLM sees the rows, not a flat 12k excerpt: same row sampling as
-    // suggest-labels (all rows when they fit, stratified sample otherwise).
+    // The LLM sees the rows, not a flat 12k excerpt. ALL rows go into ONE
+    // call when they fit the context budget (large API models see the whole
+    // file at once); otherwise the rows are CHUNKED and every chunk gets its
+    // own per-type call (map-reduce, merged + deduped below) — even a small
+    // local model then sees every row across chunks, not a truncated sample.
     let cfg = crate::pipeline_config::PipelineConfig::load(&state.data_dir);
     let root: Value = serde_json::from_str(&doc.content).unwrap_or(Value::Null);
     let all_rows = collect_rows(&root);
@@ -785,32 +790,57 @@ pub async fn generate_examples(
     let include_budget = cfg
         .sample_char_budget()
         .max((provider.num_ctx as f64 * crate::pipeline_config::CHARS_PER_TOKEN * cfg.preprocessing.context_safety_factor * 0.5) as usize);
-    let (rows, included_items) = sample_rows_for_prompt(&all_rows, include_budget);
-    let sample_text = if rows.is_empty() {
-        format!(
-            "Source file: {} ({} chars)\nNot a flat table format. Content excerpt ({} of {} chars, spans head/middle/tail):\n{}",
-            doc.name,
-            doc.content.chars().count(),
-            include_budget.min(doc.content.chars().count()),
-            doc.content.chars().count(),
-            excerpt_strategic(&doc.content, include_budget)
-        )
-    } else {
-        let lines: Vec<String> = rows
+    let total_chars: usize = all_rows
+        .iter()
+        .map(|r| serde_json::to_string(r).map(|s| s.len()).unwrap_or(0))
+        .sum();
+    const MAX_CHUNKS: usize = 8;
+    let (chunks, chunks_total, chunk_sampled) = if all_rows.is_empty() {
+        // Not a flat table: strategic excerpt as the single chunk.
+        (vec![(excerpt_strategic(&doc.content, include_budget), 0usize)], 1usize, false)
+    } else if total_chars <= include_budget {
+        let lines: Vec<String> = all_rows
             .iter()
             .map(|r| format!("- {}", serde_json::to_string(r).unwrap_or_default()))
             .collect();
-        format!(
-            "Source file: {} ({} chars)\n{included_items} of {total_items} items included:\n{}",
-            doc.name,
-            doc.content.chars().count(),
-            lines.join("\n")
-        )
+        (vec![(lines.join("\n"), total_items)], 1usize, false)
+    } else {
+        chunk_rows(&all_rows, (include_budget * 4 / 5).max(2000), MAX_CHUNKS)
     };
-    let mut user = format!("{sample_text}\n\nAdditional instruction:\n{}", body.instruction);
-    if let Some(fa) = &body.file_analysis {
-        user = append_file_analysis(user, fa);
-    }
+    let n_chunks = chunks.len();
+    let build_user = |chunk_text: &str, chunk_rows_n: usize, ci: usize| {
+        let head = if all_rows.is_empty() {
+            format!(
+                "Source file: {} ({} chars)\nNot a flat table format. Content excerpt ({} of {} chars, spans head/middle/tail):\n{}",
+                doc.name,
+                doc.content.chars().count(),
+                include_budget.min(doc.content.chars().count()),
+                doc.content.chars().count(),
+                chunk_text
+            )
+        } else {
+            let note = if n_chunks > 1 {
+                if chunk_sampled {
+                    format!(" — CHUNK {}/{} shown of {} chunks (evenly spaced across the whole file)", ci + 1, n_chunks, chunks_total)
+                } else {
+                    format!(" — chunk {}/{}", ci + 1, n_chunks)
+                }
+            } else {
+                String::new()
+            };
+            format!(
+                "Source file: {} ({} chars){}\n{chunk_rows_n} of {total_items} items in this chunk:\n{chunk_text}",
+                doc.name,
+                doc.content.chars().count(),
+                note
+            )
+        };
+        let mut u = format!("{head}\n\nAdditional instruction:\n{}", body.instruction);
+        if let Some(fa) = &body.file_analysis {
+            u = append_file_analysis(u, fa);
+        }
+        u
+    };
 
     let mut all_examples: Vec<Value> = Vec::new();
     let mut systems: Vec<String> = Vec::new();
@@ -818,36 +848,62 @@ pub async fn generate_examples(
     let mut any_truncated = false;
     let mut per_type: serde_json::Map<String, Value> = serde_json::Map::new();
 
-    // One focused call per enabled example type (per-type batching).
-    for t in &types {
-        let system = gen_ex_system(t, &body.mode, &expertise, &labels_line, target_count, false);
-        let messages = vec![
-            json!({ "role": "system", "content": system }),
-            json!({ "role": "user", "content": user }),
-        ];
-        let content = crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
-        let parsed = crate::routes::api::extract_json(&content);
-        let mut examples: Vec<Value> = match &parsed {
-            Some(p) => p.get("examples").and_then(|e| e.as_array()).cloned().unwrap_or_default(),
-            None => {
-                any_truncated = true;
-                salvage_examples(&content)
+    // One focused call per enabled example type AND per chunk (per-type
+    // batching × chunking); results merge + dedupe below.
+    for (ci, (chunk_text, chunk_rows_n)) in chunks.iter().enumerate() {
+        let user = build_user(chunk_text, *chunk_rows_n, ci);
+        for t in &types {
+            let system = gen_ex_system(t, &body.mode, &expertise, &labels_line, target_count, false);
+            let messages = vec![
+                json!({ "role": "system", "content": system }),
+                json!({ "role": "user", "content": user }),
+            ];
+            let content = crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
+            let parsed = crate::routes::api::extract_json(&content);
+            let mut examples: Vec<Value> = match &parsed {
+                Some(p) => p.get("examples").and_then(|e| e.as_array()).cloned().unwrap_or_default(),
+                None => {
+                    any_truncated = true;
+                    salvage_examples(&content)
+                }
+            };
+            // The call was single-type — force the type, never trust the model here.
+            for ex in &mut examples {
+                if let Some(obj) = ex.as_object_mut() {
+                    obj.insert("type".into(), json!(t));
+                }
             }
-        };
-        // The call was single-type — force the type, never trust the model here.
-        for ex in &mut examples {
-            if let Some(obj) = ex.as_object_mut() {
-                obj.insert("type".into(), json!(t));
-            }
+            let prev = per_type.get(t).and_then(|v| v.as_u64()).unwrap_or(0);
+            per_type.insert(t.clone(), json!(prev + examples.len() as u64));
+            systems.push(format!("=== LLM call for type \"{t}\" (chunk {ci}/{n_chunks}) ===\n{system}"));
+            raw_calls.push(format!("=== type: {t} · chunk {ci}/{n_chunks} ===\n{content}"));
+            all_examples.extend(examples);
         }
-        per_type.insert(t.clone(), json!(examples.len()));
-        systems.push(format!("=== LLM call for type \"{t}\" ===\n{system}"));
-        raw_calls.push(format!("=== type: {t} ===\n{content}"));
-        all_examples.extend(examples);
     }
 
     // Server-side validation + targeted retry: any enabled type that yielded
-    // zero examples gets one short, focused second call.
+    // zero examples gets one short, focused second call over a stratified
+    // sample of the whole file.
+    let (retry_rows, retry_included) = sample_rows_for_prompt(&all_rows, include_budget);
+    let retry_user = if retry_rows.is_empty() {
+        build_user(&excerpt_strategic(&doc.content, include_budget), 0, 0)
+    } else {
+        let lines: Vec<String> = retry_rows
+            .iter()
+            .map(|r| format!("- {}", serde_json::to_string(r).unwrap_or_default()))
+            .collect();
+        let head = format!(
+            "Source file: {} ({} chars)\n{retry_included} of {total_items} items included (stratified sample across the file):\n{}",
+            doc.name,
+            doc.content.chars().count(),
+            lines.join("\n")
+        );
+        let mut u = format!("{head}\n\nAdditional instruction:\n{}", body.instruction);
+        if let Some(fa) = &body.file_analysis {
+            u = append_file_analysis(u, fa);
+        }
+        u
+    };
     for t in &types {
         let n = per_type.get(t).and_then(|v| v.as_u64()).unwrap_or(0);
         if n > 0 {
@@ -856,7 +912,7 @@ pub async fn generate_examples(
         let system = gen_ex_system(t, &body.mode, &expertise, &labels_line, target_count, true);
         let messages = vec![
             json!({ "role": "system", "content": system }),
-            json!({ "role": "user", "content": user }),
+            json!({ "role": "user", "content": retry_user }),
         ];
         if let Ok(content) = crate::routes::assistant::call_model_once(&state, &provider, &messages).await {
             let parsed = crate::routes::api::extract_json(&content);
@@ -899,6 +955,9 @@ pub async fn generate_examples(
         "count": count,
         "examples": all_examples,
         "per_type": Value::Object(per_type),
+        "chunks": n_chunks,
+        "chunks_total": chunks_total,
+        "chunk_sampled": chunk_sampled,
     })))
 }
 
@@ -1085,6 +1144,41 @@ fn sample_rows_for_prompt(all_rows: &[Value], include_budget: usize) -> (Vec<Val
     }
     let included = rows.len();
     (rows, included)
+}
+
+/// Split row objects into rendered chunks that each fit `chunk_size` chars.
+/// When more than `max_chunks` chunks result, `max_chunks` evenly spaced
+/// chunks are kept (first and last always included, so the view still spans
+/// the whole file) and `sampled` is true.
+/// Returns (chunks, total_chunks_before_cap, sampled).
+fn chunk_rows(all_rows: &[Value], chunk_size: usize, max_chunks: usize) -> (Vec<(String, usize)>, usize, bool) {
+    let mut chunks: Vec<(String, usize)> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_chars = 0usize;
+    let mut cur_rows = 0usize;
+    for r in all_rows {
+        let line = format!("- {}", serde_json::to_string(r).unwrap_or_default());
+        if !cur.is_empty() && cur_chars + line.len() + 1 > chunk_size {
+            chunks.push((std::mem::take(&mut cur), cur_rows));
+            cur_chars = 0;
+            cur_rows = 0;
+        }
+        cur_chars += line.len() + 1;
+        cur_rows += 1;
+        cur.push_str(&line);
+        cur.push('\n');
+    }
+    if !cur.is_empty() {
+        chunks.push((cur, cur_rows));
+    }
+    let total = chunks.len();
+    if total <= max_chunks {
+        return (chunks, total, false);
+    }
+    let mut idx: Vec<usize> = (0..max_chunks).map(|i| i * total / max_chunks).collect();
+    idx[max_chunks - 1] = total - 1;
+    let sampled: Vec<(String, usize)> = idx.into_iter().map(|i| chunks[i].clone()).collect();
+    (sampled, total, true)
 }
 
 /// Append the optional LLM file analysis (Pre-Processing, card 2) to a user
@@ -1978,6 +2072,26 @@ mod tests {
         let num = keys.iter().find(|k| k["key"] == "count").unwrap();
         assert_eq!(num["type"], "number");
         assert_eq!(num["distinct"], 0);
+    }
+
+    #[test]
+    fn chunk_rows_caps_at_max_and_spans_whole_file() {
+        let rows: Vec<Value> = (0..100)
+            .map(|i| json!({ "id": i, "text": format!("item-{i}-{}", "x".repeat(80)) }))
+            .collect();
+        // everything fits -> one chunk, not sampled
+        let (ch, total, sampled) = chunk_rows(&rows, usize::MAX, 8);
+        assert_eq!(ch.len(), 1);
+        assert_eq!(total, 1);
+        assert!(!sampled);
+        // tiny budget -> more chunks than the cap -> capped at 8, evenly
+        // spaced, first and last chunk kept
+        let (ch, total, sampled) = chunk_rows(&rows, 500, 8);
+        assert!(total > 8);
+        assert_eq!(ch.len(), 8);
+        assert!(sampled);
+        assert!(ch[0].0.contains("item-0-"));
+        assert!(ch[7].0.contains("item-99-"));
     }
 
     #[test]

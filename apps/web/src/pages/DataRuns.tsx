@@ -1225,7 +1225,7 @@ export default function DataRuns() {
       });
       const ptStr = Object.entries(pt).map(([k, v]) => `${k}:${v}`).join(" ");
       const total = Object.values(pt).reduce((a, b) => a + b, 0);
-      setActionNote(`Examples ${genExMode === "extract" ? "extracted" : "generated"}${types.length === 1 ? ` (type ${types[0]} only)` : ""}: ${total}${ptStr ? ` (${ptStr})` : ""}`);
+      setActionNote(`Examples ${genExMode === "extract" ? "extracted" : "generated"}${types.length === 1 ? ` (type ${types[0]} only)` : ""}: ${total}${ptStr ? ` (${ptStr})` : ""}${Number(data.chunks) > 1 ? ` · ${data.chunks}${data.chunk_sampled ? ` of ${data.chunks_total}` : ""} chunks` : ""}`);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
