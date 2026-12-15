@@ -1080,6 +1080,43 @@ Input data:
 </instructions>
 "#;
 
+/// System-prompt template for the per-type example-curation call (Prompt C).
+/// Rendered via render_prompt() with {expertise} {mode_rule} {labels} {type}
+/// {rule} {target_count} {retry_note} {output_format} — used for BOTH the
+/// initial call and the retry so the two can never drift apart.
+pub const GENERATE_EXAMPLES_SYSTEM: &str = r#"---
+prompt: example-curation
+pipeline_stage: "5 Examples Curation (Human Check)"
+mode: {mode}
+example_type: {type}
+target_count: {target_count}
+rendered_at: {rendered_at}
+---
+
+<instructions>
+## Role
+You are a Machine Learning Engineer conducting the example-curation step of a
+spaCy training-data pipeline. You are an expert in {expertise}.
+
+## Task
+{mode_rule}
+
+Your task in THIS call: produce ONLY examples of type "{type}".
+- {rule}
+
+Labels (use ONLY these; multi-label: assign the FULL applicable set, i.e.
+every ancestor class from the vocabulary, not just the leaf): {labels}
+
+{retry_note}
+## Output format
+{output_format}
+
+## Rules
+- Ground every example in the source data below — never fabricate source facts.
+- A smaller complete set is better than padding.
+</instructions>
+"#;
+
 fn build_system_prompt(state: &AppState, profile: &Profile) -> String {
     let mut parts: Vec<String> = Vec::new();
     parts.push(crate::routes::prompts::builtin_content(

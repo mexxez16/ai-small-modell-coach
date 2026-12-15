@@ -1052,6 +1052,27 @@ async fn stage_ai_annotate(
             "{base_instruction}\n\nLabel analysis prompt and examples from the labeling step:\n{analysis_prompt}"
         )
     };
+    // LLM file analysis (Pre-Processing, Karte 2): nur wenn der Run das
+    // explizit aktiviert hat (use_file_analysis), fließt sie in die
+    // Annotate-Instruction ein — derselbe Text, den auch die Label-Strategie
+    // und die Example-Curation sehen.
+    let use_file_analysis = config
+        .get(crate::routes::USE_FILE_ANALYSIS_KEY)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let file_analysis = config
+        .get(crate::routes::FILE_ANALYSIS_KEY)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let base_instruction = if use_file_analysis && !file_analysis.is_empty() {
+        format!(
+            "{base_instruction}\n\nFile analysis (LLM, pre-processing):\n{file_analysis}"
+        )
+    } else {
+        base_instruction
+    };
     let payload = json!({
         "provider_id": config.get("provider_id").and_then(|v| v.as_str()).unwrap_or(""),
         "item_ids": candidates.iter().map(|i| i.id.clone()).collect::<Vec<_>>(),

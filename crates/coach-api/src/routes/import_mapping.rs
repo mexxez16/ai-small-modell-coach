@@ -334,6 +334,9 @@ pub struct SuggestLabelsRequest {
     /// example_types) so the LLM sees what the labels are used for.
     #[serde(default)]
     pub context: Value,
+    /// Optional LLM file analysis (pre-processing) appended to the user prompt.
+    #[serde(default)]
+    pub file_analysis: Option<String>,
 }
 
 
@@ -625,6 +628,59 @@ fn example_type_rule(t: &str) -> &'static str {
     }
 }
 
+/// Output-format block for the example-curation call — same shape as the
+/// label-strategy formatter (output_format_block): instruction, JSON shape,
+/// one example.
+fn examples_output_format() -> String {
+    "Respond ONLY with a JSON object:\n{\"examples\": [{\"text\": \"<the example text>\", \"labels\": [\"<label>\", ...], \"type\": \"<example|negative|contrastive|pair>\"}]}\nExample: {\"examples\": [{\"text\": \"a laptop\", \"labels\": [\"Object\"], \"type\": \"example\"}]}\nNo prose, no markdown fences.".to_string()
+}
+
+/// Render the per-type example-curation system prompt from the builtin
+/// template (builtin-generate-examples, overridable in the prompt library).
+/// ONE function for the initial call AND the retry — the two cannot drift.
+fn gen_ex_system(
+    t: &str,
+    mode: &str,
+    expertise: &str,
+    labels_line: &str,
+    target_count: u32,
+    retry: bool,
+) -> String {
+    let mode_rule = if mode == "extract" {
+        format!(
+            "Extract the EXISTING examples of this type from the source data below — verbatim, with their full label set; never invent new ones. Aim for up to {target_count} examples per label."
+        )
+    } else {
+        format!(
+            "Generate new training examples of this type from the source data below. Aim for about {target_count} diverse, high-quality examples."
+        )
+    };
+    let retry_note = if retry {
+        "A previous attempt failed to return valid JSON. Retry now: keep it SHORT and valid.\n".to_string()
+    } else {
+        String::new()
+    };
+    let tpl = crate::routes::prompts::builtin_content(
+        "builtin-generate-examples",
+        crate::routes::assistant::GENERATE_EXAMPLES_SYSTEM.to_string(),
+    );
+    render_prompt(
+        &tpl,
+        &[
+            ("mode", mode.to_string()),
+            ("type", t.to_string()),
+            ("target_count", target_count.to_string()),
+            ("rendered_at", coach_core::model::now().to_rfc3339()),
+            ("expertise", expertise.to_string()),
+            ("mode_rule", mode_rule),
+            ("labels", labels_line.to_string()),
+            ("rule", example_type_rule(t).to_string()),
+            ("retry_note", retry_note),
+            ("output_format", examples_output_format()),
+        ],
+    )
+}
+
 /// Salvage complete example objects from possibly truncated LLM output:
 /// walks every balanced {...} span and keeps the ones that parse to an object
 /// with a string "text" field. Elements cut off mid-object are dropped, the
@@ -708,8 +764,8 @@ pub async fn generate_examples(
         .ok_or_else(|| {
             coach_core::CoreError::InvalidQuery(format!("unknown provider {}", body.provider_id))
         })?;
-    let mode_word = if body.mode == "extract" { "extract the existing" } else { "generate new" };
     let expertise = expertise_block(&body.target_component, body.multi_label, &body.example_types);
+    let target_count = body.examples_per_label.unwrap_or(8).max(1);
     let types: Vec<String> = if body.example_types.is_empty() {
         vec!["example".to_string()]
     } else {
@@ -720,13 +776,41 @@ pub async fn generate_examples(
     } else {
         body.labels.join(", ")
     };
-    let user = format!(
-        "Source file: {} ({} chars). Excerpt:\n{}\n\nAdditional instruction:\n{}",
-        doc.name,
-        doc.content.chars().count(),
-        crate::routes::api::truncate_text(&doc.content, 12000),
-        body.instruction
-    );
+    // The LLM sees the rows, not a flat 12k excerpt: same row sampling as
+    // suggest-labels (all rows when they fit, stratified sample otherwise).
+    let cfg = crate::pipeline_config::PipelineConfig::load(&state.data_dir);
+    let root: Value = serde_json::from_str(&doc.content).unwrap_or(Value::Null);
+    let all_rows = collect_rows(&root);
+    let total_items = all_rows.len();
+    let include_budget = cfg
+        .sample_char_budget()
+        .max((provider.num_ctx as f64 * crate::pipeline_config::CHARS_PER_TOKEN * cfg.preprocessing.context_safety_factor * 0.5) as usize);
+    let (rows, included_items) = sample_rows_for_prompt(&all_rows, include_budget);
+    let sample_text = if rows.is_empty() {
+        format!(
+            "Source file: {} ({} chars)\nNot a flat table format. Content excerpt ({} of {} chars, spans head/middle/tail):\n{}",
+            doc.name,
+            doc.content.chars().count(),
+            include_budget.min(doc.content.chars().count()),
+            doc.content.chars().count(),
+            excerpt_strategic(&doc.content, include_budget)
+        )
+    } else {
+        let lines: Vec<String> = rows
+            .iter()
+            .map(|r| format!("- {}", serde_json::to_string(r).unwrap_or_default()))
+            .collect();
+        format!(
+            "Source file: {} ({} chars)\n{included_items} of {total_items} items included:\n{}",
+            doc.name,
+            doc.content.chars().count(),
+            lines.join("\n")
+        )
+    };
+    let mut user = format!("{sample_text}\n\nAdditional instruction:\n{}", body.instruction);
+    if let Some(fa) = &body.file_analysis {
+        user = append_file_analysis(user, fa);
+    }
 
     let mut all_examples: Vec<Value> = Vec::new();
     let mut systems: Vec<String> = Vec::new();
@@ -736,10 +820,7 @@ pub async fn generate_examples(
 
     // One focused call per enabled example type (per-type batching).
     for t in &types {
-        let system = format!(
-            "You are a Machine Learning Engineer conducting the example-curation step of a spaCy training-data pipeline. You are an expert in {expertise}. {mode_word} training examples from the source data below.\n\nLabels (use ONLY these; multi-label: assign the FULL applicable set, i.e. every ancestor class from the vocabulary, not just the leaf): {labels_line}\n\nYour task in THIS call: produce ONLY examples of type \"{t}\".\n- {}\n\nGuidance: aim for about 5-10 diverse, high-quality examples of this type. A smaller complete set is better than padding — never fabricate source facts.\nRespond with JSON only, no prose: {{\"examples\": [{{\"text\": ..., \"labels\": [...], \"type\": \"{t}\"}}, ...]}}",
-            example_type_rule(t)
-        );
+        let system = gen_ex_system(t, &body.mode, &expertise, &labels_line, target_count, false);
         let messages = vec![
             json!({ "role": "system", "content": system }),
             json!({ "role": "user", "content": user }),
@@ -772,10 +853,7 @@ pub async fn generate_examples(
         if n > 0 {
             continue;
         }
-        let system = format!(
-            "You are a Machine Learning Engineer conducting the example-curation step of a spaCy training-data pipeline. You are an expert in {expertise}.\n\nA previous attempt failed to return valid JSON for example type \"{t}\". Retry now: produce ONLY type \"{t}\" examples from the source data below. Keep it SHORT and valid — 3 to 8 examples.\n- {}\n\nLabels (use ONLY these): {labels_line}\nRespond with JSON only, no prose: {{\"examples\": [{{\"text\": ..., \"labels\": [...], \"type\": \"{t}\"}}, ...]}}",
-            example_type_rule(t)
-        );
+        let system = gen_ex_system(t, &body.mode, &expertise, &labels_line, target_count, true);
         let messages = vec![
             json!({ "role": "system", "content": system }),
             json!({ "role": "user", "content": user }),
@@ -840,6 +918,12 @@ pub struct GenerateExamplesRequest {
     pub mode: String,
     #[serde(default)]
     pub instruction: String,
+    /// Target number of examples per label/type, rendered into the prompt.
+    #[serde(default)]
+    pub examples_per_label: Option<u32>,
+    /// Optional LLM file analysis (pre-processing) appended to the user prompt.
+    #[serde(default)]
+    pub file_analysis: Option<String>,
 }
 
 fn default_mode() -> String {
@@ -894,21 +978,124 @@ fn excerpt_strategic(content: &str, budget: usize) -> String {
     )
 }
 
-/// Per-key evidence for the LLM mapping suggestion: distinct count + samples.
-fn schema_evidence(root: &Value) -> Value {
-    let mut counts: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
-        Default::default();
-    collect_label_candidates(root, &mut counts);
-    let mut keys: Vec<Value> = counts
+/// Per-key evidence for the LLM mapping suggestion — ONE walk over the tree
+/// producing value type, distinct count, average value length and sample
+/// values per key. `sample_cap` comes from pipeline_config (schema_sample_cap).
+fn schema_evidence(root: &Value, sample_cap: usize) -> Value {
+    struct Acc {
+        distinct: std::collections::BTreeSet<String>,
+        types: std::collections::BTreeSet<&'static str>,
+        len_sum: usize,
+        len_n: usize,
+    }
+    fn walk(v: &Value, out: &mut std::collections::HashMap<String, Acc>) {
+        match v {
+            Value::Object(map) => {
+                for (k, val) in map {
+                    let (t, s) = match val {
+                        Value::String(s) => ("string", Some(s.clone())),
+                        Value::Number(_) => ("number", None),
+                        Value::Bool(_) => ("bool", None),
+                        Value::Array(_) => ("array", None),
+                        Value::Object(_) => ("object", None),
+                        Value::Null => ("null", None),
+                    };
+                    let acc = out.entry(k.clone()).or_insert_with(|| Acc {
+                        distinct: Default::default(),
+                        types: Default::default(),
+                        len_sum: 0,
+                        len_n: 0,
+                    });
+                    acc.types.insert(t);
+                    if let Some(s) = s {
+                        let s = s.trim();
+                        // URIs (ontologische IRIs, Links) sind nie Label-Werte.
+                        if !s.is_empty() && s.len() <= 48 && !s.starts_with("http://") && !s.starts_with("https://") {
+                            acc.len_sum += s.len();
+                            acc.len_n += 1;
+                            acc.distinct.insert(s.to_string());
+                        }
+                    }
+                    walk(val, out);
+                }
+            }
+            Value::Array(items) => {
+                for v in items {
+                    walk(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut acc: std::collections::HashMap<String, Acc> = Default::default();
+    walk(root, &mut acc);
+    let mut keys: Vec<Value> = acc
         .into_iter()
-        .map(|(k, vals)| {
-            let mut samples: Vec<String> = vals.iter().take(6).cloned().collect();
+        .map(|(k, a)| {
+            let mut samples: Vec<String> = a.distinct.iter().take(sample_cap).cloned().collect();
             samples.sort();
-            json!({ "key": k, "distinct": vals.len(), "samples": samples })
+            let avg_len = if a.len_n > 0 { a.len_sum / a.len_n } else { 0 };
+            let mut types: Vec<&str> = a.types.into_iter().collect();
+            types.sort_unstable();
+            json!({
+                "key": k,
+                "type": types.join("|"),
+                "distinct": a.distinct.len(),
+                "avg_len": avg_len,
+                "samples": samples,
+            })
         })
         .collect();
     keys.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
     json!({ "keys": keys })
+}
+
+/// Stratified row sample for the LLM prompt: ALL rows when they fit the char
+/// budget, otherwise evenly spread indices (so sorted files don't hide whole
+/// label regions) until the budget is full. Shared by suggest-labels and
+/// generate-examples so both see the same view of the file.
+fn sample_rows_for_prompt(all_rows: &[Value], include_budget: usize) -> (Vec<Value>, usize) {
+    let mut rows: Vec<Value> = Vec::new();
+    if all_rows.is_empty() {
+        return (rows, 0);
+    }
+    let n = all_rows.len();
+    let total_chars: usize = all_rows
+        .iter()
+        .map(|r| serde_json::to_string(r).map(|s| s.len()).unwrap_or(0))
+        .sum();
+    let idx: Vec<usize> = if total_chars <= include_budget {
+        (0..n).collect()
+    } else {
+        let mut idx: Vec<usize> = (0..n).step_by((n / 24).max(1)).collect();
+        if idx.last() != Some(&(n - 1)) {
+            idx.push(n - 1);
+        }
+        idx
+    };
+    let mut used = 0usize;
+    for i in idx {
+        let r = &all_rows[i];
+        let s = serde_json::to_string(r).unwrap_or_default();
+        if !rows.is_empty() && used + s.len() > include_budget {
+            break;
+        }
+        used += s.len();
+        rows.push(r.clone());
+    }
+    let included = rows.len();
+    (rows, included)
+}
+
+/// Append the optional LLM file analysis (Pre-Processing, card 2) to a user
+/// prompt as a labeled section — one place so every pipeline prompt formats it
+/// the same way.
+fn append_file_analysis(prompt: String, file_analysis: &str) -> String {
+    let fa = file_analysis.trim();
+    if fa.is_empty() {
+        return prompt;
+    }
+    format!("{prompt}\n\n## File analysis (LLM, pre-processing)\n{fa}")
 }
 
 /// Schema block for suggest-labels. The label field comes from the stored
@@ -1031,31 +1218,7 @@ pub async fn suggest_labels(
         .max((provider.num_ctx as f64 * crate::pipeline_config::CHARS_PER_TOKEN * cfg.preprocessing.context_safety_factor * 0.5) as usize);
     // Stratified sample across the whole file (so sorted files don't hide
     // whole label regions); ALL rows when they fit the budget.
-    let mut rows: Vec<Value> = Vec::new();
-    let mut used = 0usize;
-    if !all_rows.is_empty() {
-        let n = all_rows.len();
-        let total_chars: usize = all_rows.iter().map(|r| serde_json::to_string(r).map(|s| s.len()).unwrap_or(0)).sum();
-        let idx: Vec<usize> = if total_chars <= include_budget {
-            (0..n).collect()
-        } else {
-            let mut idx: Vec<usize> = (0..n).step_by((n / 24).max(1)).collect();
-            if idx.last() != Some(&(n - 1)) {
-                idx.push(n - 1);
-            }
-            idx
-        };
-        for i in idx {
-            let r = &all_rows[i];
-            let s = serde_json::to_string(r).unwrap_or_default();
-            if !rows.is_empty() && used + s.len() > include_budget {
-                break;
-            }
-            used += s.len();
-            rows.push(r.clone());
-        }
-    }
-    let included_items = rows.len();
+    let (rows, included_items) = sample_rows_for_prompt(&all_rows, include_budget);
 
     let context_refs: Vec<String> = body
         .context
@@ -1165,6 +1328,10 @@ pub async fn suggest_labels(
         user_items.clone()
     } else {
         format!("{user_items}\n\nAdditional instruction from the user:\n{user_prompt}")
+    };
+    let user = match &body.file_analysis {
+        Some(fa) => append_file_analysis(user, fa),
+        None => user,
     };
 
     let messages = vec![
@@ -1361,7 +1528,8 @@ pub async fn suggest_mapping_llm(
             coach_core::CoreError::InvalidQuery(format!("unknown provider {}", body.provider_id))
         })?;
     let root: Value = serde_json::from_str(&doc.content).unwrap_or(Value::Null);
-    let evidence = schema_evidence(&root);
+    let pcfg = crate::pipeline_config::PipelineConfig::load(&state.data_dir);
+    let evidence = schema_evidence(&root, pcfg.schema_sample_cap());
     let rows = collect_rows(&root);
     let budget = 60_000usize;
     let excerpt = excerpt_strategic(&doc.content, budget);
@@ -1774,6 +1942,42 @@ mod tests {
         for k in ["x", "y"] {
             assert!(!out.contains(&format!("{{{k}}}")));
         }
+    }
+
+    #[test]
+    fn gen_ex_system_renders_all_placeholders_for_initial_and_retry() {
+        let sys = gen_ex_system("example", "extract", "data labeling", "A, B", 5, false);
+        let retry = gen_ex_system("negative", "generate", "data labeling", "A", 8, true);
+        for s in [&sys, &retry] {
+            for ph in ["{mode}", "{type}", "{target_count}", "{expertise}", "{mode_rule}", "{labels}", "{rule}", "{retry_note}", "{output_format}", "{rendered_at}"] {
+                assert!(!s.contains(ph), "leftover placeholder {ph} in {s}");
+            }
+            assert!(s.contains("Respond ONLY with a JSON object"));
+        }
+        assert!(sys.contains("verbatim"), "extract mode rule missing");
+        assert!(retry.contains("previous attempt failed"), "retry note missing");
+    }
+
+    #[test]
+    fn schema_evidence_respects_sample_cap_and_adds_types() {
+        let rows: Vec<Value> = (0..30)
+            .map(|i| json!({ "label": format!("value-{i}"), "count": i }))
+            .collect();
+        let root = json!({ "rows": rows });
+        let ev = schema_evidence(&root, 20);
+        let keys = ev["keys"].as_array().unwrap();
+        // "label" + "count" + the top-level "rows" (array) key.
+        assert_eq!(keys.len(), 3);
+        let rows_key = keys.iter().find(|k| k["key"] == "rows").unwrap();
+        assert_eq!(rows_key["type"], "array");
+        let label = keys.iter().find(|k| k["key"] == "label").unwrap();
+        assert_eq!(label["type"], "string");
+        assert_eq!(label["distinct"], 30);
+        assert_eq!(label["samples"].as_array().unwrap().len(), 20);
+        assert!(label.get("avg_len").is_some());
+        let num = keys.iter().find(|k| k["key"] == "count").unwrap();
+        assert_eq!(num["type"], "number");
+        assert_eq!(num["distinct"], 0);
     }
 
     #[test]

@@ -182,6 +182,18 @@ fn builtin_prompts() -> Vec<SavedPrompt> {
         overridden: false,
     });
 
+    // 5) Example-curation call (Prompt C, system side) — ONE template for the
+    // initial per-type call AND the retry, so the two cannot drift apart.
+    out.push(SavedPrompt {
+        id: "builtin-generate-examples".into(),
+        name: "Example curation (fixed)".into(),
+        scope: "system".into(),
+        purpose: "Pipeline: 5 Examples Curation (Human Check). System prompt of the per-example-type 'Generate examples' call; {expertise} {mode} {mode_rule} {labels} {type} {rule} {target_count} {retry_note} {output_format} {rendered_at} are rendered per call.".into(),
+        content: crate::routes::assistant::GENERATE_EXAMPLES_SYSTEM.to_string(),
+        updated_at: String::new(),
+        overridden: false,
+    });
+
     out
 }
 

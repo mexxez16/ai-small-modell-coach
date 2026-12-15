@@ -12,6 +12,8 @@ pub struct SuggestCfg {
     pub label_value_cap: Option<usize>,
     /// Character budget for the item sample sent to the model.
     pub sample_char_budget: usize,
+    /// Max sample values shown per key in the schema-evidence block.
+    pub schema_sample_cap: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +37,7 @@ impl Default for PipelineConfig {
             suggest: SuggestCfg {
                 label_value_cap: None,
                 sample_char_budget: 20_000,
+                schema_sample_cap: 20,
             },
             preprocessing: PreprocCfg {
                 context_safety_factor: 0.6,
@@ -84,6 +87,11 @@ impl PipelineConfig {
 
     pub fn sample_char_budget(&self) -> usize {
         self.suggest.sample_char_budget
+    }
+
+    /// Max sample values shown per key in the schema-evidence block.
+    pub fn schema_sample_cap(&self) -> usize {
+        self.suggest.schema_sample_cap.max(1)
     }
 
     /// Char budget for the source text before chunking is recommended.

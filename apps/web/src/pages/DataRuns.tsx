@@ -514,6 +514,8 @@ type RunConfig = {
   lastSuggestSystem: string;
   lastSuggestRaw: string;
   fileAnalysis: string;
+  useFileAnalysis: boolean;
+  examplesPerLabel: number;
 };
 
 const DEFAULT_CONFIG: RunConfig = {
@@ -539,6 +541,8 @@ const DEFAULT_CONFIG: RunConfig = {
   lastSuggestSystem: "",
   lastSuggestRaw: "",
   fileAnalysis: "",
+  useFileAnalysis: false,
+  examplesPerLabel: 8,
   labelPrompt: "",
   strictLabels: true,
   aiLimit: 0,
@@ -675,6 +679,8 @@ function stagesFromConfig(c: RunConfig): DataRunStage[] {
         // die Annotate-Instruction ein, damit konkrete Beispiele Stage 4
         // tatsächlich erreichen.
         label_analysis_prompt: c.labelPrompt || undefined,
+        use_file_analysis: c.useFileAnalysis,
+        file_analysis: c.fileAnalysis || undefined,
         // Deterministischen Vokabular-Check als Wahl lassen (Standard: an).
         strict_labels: c.strictLabels,
         kinds: c.exampleTypes,
@@ -734,6 +740,8 @@ function configFromStages(stages: DataRunStage[]): RunConfig {
       c.instruction = String(cfg.instruction ?? "");
       c.aiLabels = Array.isArray(cfg.labels) ? cfg.labels.join(", ") : "";
       c.labelPrompt = String(cfg.label_analysis_prompt ?? "");
+      c.useFileAnalysis = cfg.use_file_analysis === undefined ? Boolean(cfg.file_analysis) : Boolean(cfg.use_file_analysis);
+      if (cfg.file_analysis) c.fileAnalysis = String(cfg.file_analysis);
       c.strictLabels = cfg.strict_labels === undefined ? true : Boolean(cfg.strict_labels);
       c.exampleTypes = Array.isArray(cfg.kinds) && cfg.kinds.length ? (cfg.kinds as string[]) : c.exampleTypes;
       c.aiLimit = Number(cfg.limit ?? 0);
@@ -1145,9 +1153,85 @@ export default function DataRuns() {
   const [rawProposal, setRawProposal] = useState("");
   const [renderedSystem, setRenderedSystem] = useState("");
   const [selfConsistency, setSelfConsistency] = useState(false);
-  const [genEx, setGenEx] = useState<{ raw: string; count: number; system?: string; truncated?: boolean } | null>(null);
+  const [genEx, setGenEx] = useState<{ raw: string; count: number; system?: string; truncated?: boolean; perType?: Record<string, number> } | null>(null);
   const [genExMode, setGenExMode] = useState<"extract" | "generate">("extract");
   const [genExBusy, setGenExBusy] = useState(false);
+  // One caller for the full run AND for regenerating a single example type:
+  // single-type calls merge into the existing raw document (replace that
+  // type's examples, dedupe by text) instead of overwriting everything.
+  const callGenEx = async (types: string[]) => {
+    if (!cfg.sourceId || !cfg.providerId || genExBusy) return;
+    setGenExBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/imports/${cfg.sourceId}/generate-examples`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider_id: cfg.providerId,
+          target_component: cfg.targetComponent,
+          multi_label: isMultiLabel(cfg),
+          labels: cfg.aiLabels.split(",").map((s) => s.trim()).filter(Boolean),
+          example_types: types,
+          mode: genExMode,
+          instruction: cfg.labelPrompt,
+          examples_per_label: cfg.examplesPerLabel || undefined,
+          file_analysis: cfg.useFileAnalysis && cfg.fileAnalysis ? cfg.fileAnalysis : undefined,
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const pt: Record<string, number> =
+        data.per_type && typeof data.per_type === "object"
+          ? Object.fromEntries(Object.entries(data.per_type).map(([k, v]) => [k, Number(v)]))
+          : {};
+      if (data.truncated) setError("Some LLM output was truncated — complete examples were salvaged from it; please check the raw data below.");
+      setGenEx((prev) => {
+        const fallback = { raw: '{"examples": []}', count: 0, perType: {} as Record<string, number>, system: "", truncated: false };
+        const base = prev ?? fallback;
+        if (types.length === 1 && prev) {
+          try {
+            const doc = JSON.parse(base.raw);
+            const arr: unknown[] = Array.isArray(doc.examples) ? doc.examples : [];
+            const kept = arr.filter((e) => (e as { type?: string }).type !== types[0]);
+            const seen = new Set(kept.map((e) => (e as { text?: string }).text ?? ""));
+            const fresh: unknown[] = Array.isArray(data.examples) ? data.examples : [];
+            for (const e of fresh) {
+              const key = (e as { text?: string }).text ?? "";
+              if (!seen.has(key)) {
+                kept.push(e);
+                seen.add(key);
+              }
+            }
+            return {
+              ...base,
+              raw: JSON.stringify({ examples: kept }, null, 2),
+              count: kept.length,
+              perType: { ...base.perType, ...pt },
+              system: typeof data.system === "string" ? data.system : base.system,
+              truncated: Boolean(data.truncated) || Boolean(base.truncated),
+            };
+          } catch {
+            /* fall through to full replace */
+          }
+        }
+        return {
+          raw: typeof data.raw === "string" ? data.raw : "",
+          count: data.count ?? 0,
+          perType: pt,
+          system: typeof data.system === "string" ? data.system : "",
+          truncated: Boolean(data.truncated),
+        };
+      });
+      const ptStr = Object.entries(pt).map(([k, v]) => `${k}:${v}`).join(" ");
+      const total = Object.values(pt).reduce((a, b) => a + b, 0);
+      setActionNote(`Examples ${genExMode === "extract" ? "extracted" : "generated"}${types.length === 1 ? ` (type ${types[0]} only)` : ""}: ${total}${ptStr ? ` (${ptStr})` : ""}`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setGenExBusy(false);
+    }
+  };
   const [labelBusy, setLabelBusy] = useState(false);
   // Deterministischer Vokabular-Check: Ergebnis + Auswahl-Checkboxen.
   const [vocabCheck, setVocabCheck] = useState<VocabCheckResult | null>(null);
@@ -1177,6 +1261,7 @@ export default function DataRuns() {
           user_prompt: cfg.labelPrompt,
           provider_id: cfg.providerId,
           self_consistency: selfConsistency,
+          file_analysis: cfg.useFileAnalysis && cfg.fileAnalysis ? cfg.fileAnalysis : undefined,
           context: {
             run_id: runId ?? "",
             target_component: cfg.targetComponent,
@@ -1681,6 +1766,8 @@ export default function DataRuns() {
         if (fileDefaults.modelOverride) merged.modelOverride = String(fileDefaults.modelOverride);
         if (fileDefaults.review_required !== undefined) merged.reviewRequired = Boolean(fileDefaults.review_required);
         if (fileDefaults.review_per_type !== undefined) merged.reviewPerType = Boolean(fileDefaults.review_per_type);
+        if (fileDefaults.use_file_analysis !== undefined) merged.useFileAnalysis = Boolean(fileDefaults.use_file_analysis);
+        if (fileDefaults.examples_per_label !== undefined) merged.examplesPerLabel = Number(fileDefaults.examples_per_label);
         if (!detail || !Array.isArray(detail.stages)) {
           setCfg(merged);
         } else {
@@ -1746,6 +1833,8 @@ export default function DataRuns() {
       modelOverride: "processing",
       reviewRequired: "curation",
       reviewPerType: "curation",
+      useFileAnalysis: "processing",
+      examplesPerLabel: "output_settings",
       targetComponent: "output_settings",
       targetMode: "output_settings",
       targetArchitecture: "output_settings",
@@ -1769,6 +1858,8 @@ export default function DataRuns() {
     if (key === "modelOverride") snake.model = value;
     if (key === "reviewRequired") snake.review_required = value;
     if (key === "reviewPerType") snake.review_per_type = value;
+    if (key === "useFileAnalysis") snake.use_file_analysis = value;
+    if (key === "examplesPerLabel") snake.examples_per_label = value;
     if (key === "targetComponent" || key === "targetMode" || key === "targetArchitecture") {
       snake.target_schema = {
         component: key === "targetComponent" ? value : cfgRef.current.targetComponent,
@@ -1968,7 +2059,7 @@ export default function DataRuns() {
           max_len: cfg.ppMaxLen,
         };
       case "output_settings": {
-        const base: Record<string, unknown> = { example_types: cfg.exampleTypes };
+        const base: Record<string, unknown> = { example_types: cfg.exampleTypes, examples_per_label: cfg.examplesPerLabel };
         if (cfg.targetComponent) {
           base.target_schema = {
             component: cfg.targetComponent,
@@ -1984,6 +2075,7 @@ export default function DataRuns() {
           instruction: cfg.instruction,
           labels: cfg.aiLabels.split(",").map((s) => s.trim()).filter(Boolean),
           label_analysis_prompt: cfg.labelPrompt,
+          use_file_analysis: cfg.useFileAnalysis,
           strict_labels: cfg.strictLabels,
           limit: cfg.aiLimit,
           model: cfg.modelOverride,
@@ -2044,6 +2136,8 @@ export default function DataRuns() {
     if (values.model !== undefined) next.modelOverride = String(values.model ?? "");
     if (values.review_required !== undefined) next.reviewRequired = Boolean(values.review_required);
     if (values.review_per_type !== undefined) next.reviewPerType = Boolean(values.review_per_type);
+    if (values.use_file_analysis !== undefined) next.useFileAnalysis = Boolean(values.use_file_analysis);
+    if (values.examples_per_label !== undefined) next.examplesPerLabel = Number(values.examples_per_label);
     if (values.target_schema !== undefined) {
       const t = values.target_schema as
         | { component?: string; architecture?: string; options?: { mode?: string } }
@@ -2476,6 +2570,15 @@ export default function DataRuns() {
                   >
                     {fileAnalysisBusy ? "LLM analyzing…" : "Analyze file (LLM)"}
                   </button>
+                  <label style={{ display: "flex", gap: 6, alignItems: "center" }} title="When on, the file analysis text is appended to the label-strategy, example-curation and annotate prompts">
+                    <input
+                      type="checkbox"
+                      checked={cfg.useFileAnalysis}
+                      onChange={(e) => updateAndPersist("useFileAnalysis", e.target.checked)}
+                      disabled={!cfg.fileAnalysis}
+                    />
+                    Use file analysis in pipeline prompts
+                  </label>
                 </div>
                 {(fileAnalysis ?? (cfg.fileAnalysis ? { summary: cfg.fileAnalysis, chunks: 0 } : null)) && (
                   <details style={{ marginTop: 6 }} open>
@@ -2749,6 +2852,25 @@ export default function DataRuns() {
                         }
                       />
                       <span>{t.label}</span>
+                      {genEx?.perType?.[t.key] !== undefined && (
+                        <span
+                          className="stat-label"
+                          style={{ margin: 0, padding: "1px 6px", border: "1px solid var(--color-border, #ccc)", borderRadius: 4 }}
+                          title="Examples produced for this type in the last LLM call"
+                        >
+                          {genEx.perType[t.key]}
+                        </span>
+                      )}
+                      {genEx && cfg.sourceId && cfg.providerId && (
+                        <button
+                          className="button button-ghost"
+                          style={{ padding: "0 6px", fontSize: 11 }}
+                          title={`Regenerate only this example type (${t.key}) and merge into the raw response`}
+                          onClick={() => void callGenEx([t.key])}
+                        >
+                          regen
+                        </button>
+                      )}
                       <HelpBubble helpId={`pipeline.example_types.${t.key}`} />
                     </label>
                   ))}
@@ -3284,44 +3406,21 @@ export default function DataRuns() {
           <input type="radio" checked={genExMode === "generate"} onChange={() => setGenExMode("generate")} />
           Generate new from the text
         </label>
+        <label style={{ display: "flex", gap: 6, alignItems: "center" }} title="Rendered into the LLM prompt as the target count per label/type">
+          <span className="stat-label" style={{ margin: 0 }}>examples per label:</span>
+          <input
+            type="number"
+            min={1}
+            max={200}
+            style={{ width: 64 }}
+            value={cfg.examplesPerLabel}
+            onChange={(e) => updateAndPersist("examplesPerLabel", Math.max(1, Number(e.target.value) || 1))}
+          />
+        </label>
         <button
           className="button button-primary"
           disabled={genExBusy || !cfg.sourceId || !cfg.providerId}
-          onClick={async () => {
-            setGenExBusy(true);
-            try {
-              const res = await fetch(`/api/imports/${cfg.sourceId}/generate-examples`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  provider_id: cfg.providerId,
-                  target_component: cfg.targetComponent,
-                  multi_label: isMultiLabel(cfg),
-                  labels: cfg.aiLabels.split(",").map((s) => s.trim()).filter(Boolean),
-                  example_types: cfg.exampleTypes,
-                  mode: genExMode,
-                  instruction: cfg.labelPrompt,
-                }),
-              });
-              if (!res.ok) throw new Error(`HTTP ${res.status}`);
-              const data = await res.json();
-              setGenEx({
-                raw: typeof data.raw === "string" ? data.raw : "",
-                count: data.count ?? 0,
-                system: typeof data.system === "string" ? data.system : "",
-                truncated: Boolean(data.truncated),
-              });
-              if (data.truncated) setError("Some LLM output was truncated — complete examples were salvaged from it; please check the raw data below.");
-              const pt = data.per_type && typeof data.per_type === "object"
-                ? Object.entries(data.per_type).map(([k, v]) => `${k}:${v}`).join(" ")
-                : "";
-              setActionNote(`Examples ${genExMode === "extract" ? "extracted" : "generated"}: ${data.count ?? 0}${pt ? ` (${pt})` : ""}`);
-            } catch (e) {
-              setError(e instanceof Error ? e.message : String(e));
-            } finally {
-              setGenExBusy(false);
-            }
-          }}
+          onClick={() => void callGenEx(cfg.exampleTypes)}
         >
           {genExBusy ? "LLM running…" : "Generate examples (LLM)"}
         </button>
@@ -3337,7 +3436,9 @@ export default function DataRuns() {
       </div>
       {genEx && (
         <div style={{ marginTop: 8 }}>
-          <p className="stat-label">Raw data ({genEx.count} examples, editable){genEx.truncated ? " — WARNING: output truncated" : ""}</p>
+          <p className="stat-label" style={{ marginTop: 10, marginBottom: 4 }}>
+            <b>Raw response</b> ({genEx.count} examples, editable){genEx.truncated ? " — WARNING: output truncated" : ""}
+          </p>
           {genEx.system && (
             <details style={{ marginTop: 6 }} open>
               <summary style={{ cursor: "pointer", fontSize: 12 }}><b>Rendered prompt (system)</b></summary>
