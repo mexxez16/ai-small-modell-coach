@@ -1354,12 +1354,14 @@ pub async fn docs_pull(
             Ok(())
         };
         let temp_os = temp.clone().into_os_string();
+        let repo_url = body.repo.clone();
         run(&[
             "clone".as_ref(),
             "--depth".as_ref(),
             "1".as_ref(),
             "--filter=blob:none".as_ref(),
             "--sparse".as_ref(),
+            repo_url.as_ref(),
             &temp_os,
         ])
         .map_err(|e| format!("clone: {e}"))?;

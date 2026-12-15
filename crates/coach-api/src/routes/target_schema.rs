@@ -169,6 +169,8 @@ pub fn catalog() -> Value {
     })
 }
 
+/// Public catalog lookup — currently used by tests; kept as API.
+#[allow(dead_code)]
 pub fn entry(id: &str) -> Option<&'static CatalogEntry> {
     CATALOG.iter().find(|e| e.id == id)
 }

@@ -327,8 +327,6 @@ pub struct SuggestLabelsRequest {
     pub user_prompt: String,
     /// OpenAI-compatible provider used for the proposal call.
     pub provider_id: String,
-    #[serde(default)]
-    pub model: Option<String>,
     /// When true: 3 calls, labels merged by majority vote (>=2) for stability.
     #[serde(default)]
     pub self_consistency: bool,
@@ -338,22 +336,6 @@ pub struct SuggestLabelsRequest {
     pub context: Value,
 }
 
-/// Sample up to `max` rows from a JSON source for LLM inspection.
-fn sample_rows(content: &str, max: usize) -> Vec<Value> {
-    let root: Value = match serde_json::from_str(content) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    let rows: Vec<&Value> = match &root {
-        Value::Array(items) => items.iter().collect(),
-        Value::Object(map) => match map.get("rows").and_then(|r| r.as_array()) {
-            Some(rows) => rows.iter().collect(),
-            None => Vec::new(),
-        },
-        _ => Vec::new(),
-    };
-    rows.into_iter().take(max).cloned().collect()
-}
 
 /// Describe the LLM's job so it proposes labels that fit the target schema:
 /// the model sees the chosen spaCy component (classification vs. token-level),
@@ -551,7 +533,7 @@ fn normalize_label_proposals(parsed: &Value) -> Vec<Value> {
 /// only a display aid; the model does the semantic mapping).
 pub async fn map_labels(
     AxumState(state): AxumState<AppState>,
-    AxumPath(source_id): AxumPath<String>,
+    AxumPath(_source_id): AxumPath<String>,
     Json(body): Json<MapLabelsRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let provider = state
@@ -1705,7 +1687,7 @@ pub async fn convert_source_file(
                 header = row
                     .iter()
                     .enumerate()
-                    .map(|(j, c)| match c {
+                    .map(|(_j, c)| match c {
                         calamine::Data::String(s) => s.trim().to_string(),
                         other => other.to_string(),
                     })

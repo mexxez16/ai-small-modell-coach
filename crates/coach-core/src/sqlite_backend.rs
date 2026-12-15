@@ -196,7 +196,7 @@ impl SqliteStore {
         conn.execute_batch(SCHEMA)?;
         // Additive migration (older dbs): runs.model column.
         let has_model_column = {
-            let mut stmt = conn.prepare("PRAGMA table_info(runs)").ok();
+            let stmt = conn.prepare("PRAGMA table_info(runs)").ok();
             let mut found = false;
             if let Some(mut stmt) = stmt {
                 let names: Vec<String> = stmt
@@ -212,7 +212,7 @@ impl SqliteStore {
             conn.execute_batch("ALTER TABLE runs ADD COLUMN model TEXT")?;
         }
         let has_tags_column = {
-            let mut stmt = conn.prepare("PRAGMA table_info(datasets)").ok();
+            let stmt = conn.prepare("PRAGMA table_info(datasets)").ok();
             let mut found = false;
             if let Some(mut stmt) = stmt {
                 let names: Vec<String> = stmt
