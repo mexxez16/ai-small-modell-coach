@@ -629,10 +629,53 @@ function stageHealth(stage: DataRunStage): StageHealth {
   }
 }
 
-function stagesFromConfig(c: RunConfig): DataRunStage[] {
+type MappingState = { text: string; label: string; spans: string; passthrough: string; referenceFields: string };
+
+/** Mapping state -> the JSON shape the backend expects (stage config + API). */
+function mappingToShape(m: MappingState) {
+  return {
+    text: m.text.trim(),
+    label: m.label.trim() || null,
+    spans: m.spans.trim() || null,
+    passthrough: m.passthrough.split(",").map((s) => s.trim()).filter(Boolean),
+    reference_fields: m.referenceFields.split(",").map((s) => s.trim()).filter(Boolean),
+  };
+}
+
+/** Backend mapping JSON -> local mapping state. */
+function shapeToMapping(s: { text?: string; label?: string | null; spans?: string | null; passthrough?: string[]; reference_fields?: string[] } | null | undefined): MappingState {
+  return {
+    text: s?.text ?? "",
+    label: s?.label ?? "",
+    spans: s?.spans ?? "",
+    passthrough: (s?.passthrough ?? []).join(", "),
+    referenceFields: (s?.reference_fields ?? []).join(", "),
+  };
+}
+
+/** The mapping snapshot stored in a run's structured_import stage, if any. */
+function mappingFromStages(stages: DataRunStage[] | undefined): MappingState | null {
+  for (const s of stages ?? []) {
+    if ((s.kind === "structured_import" || s.kind === "ssot_import") && s.config && typeof s.config === "object" && (s.config as Record<string, unknown>).mapping) {
+      return shapeToMapping((s.config as Record<string, unknown>).mapping as never);
+    }
+  }
+  return null;
+}
+
+function stagesFromConfig(c: RunConfig, mapping?: MappingState): DataRunStage[] {
   const stages: DataRunStage[] = [];
   if (c.sourceId) {
-    stages.push({ kind: "structured_import", config: { source_id: c.sourceId, label_overrides: {} } });
+    stages.push({
+      kind: "structured_import",
+      config: {
+        source_id: c.sourceId,
+        label_overrides: {},
+        // The run owns its field mapping (4.1): snapshot it into the stage
+        // config so re-runs import with exactly this mapping.
+        ...(mapping && mapping.text.trim() ? { mapping: mappingToShape(mapping) } : {}),
+      },
+    });
   }
   // The preprocessing/checking stage runs for every run with a source:
   // `chunk: false` imports the whole (transformed) document as ONE item
@@ -972,13 +1015,20 @@ export default function DataRuns() {
       .catch(() => {});
   }, []);
   useEffect(() => {
-    loadMapping(cfg.sourceId);
+    // The run owns its field mapping (4.1): a snapshot in the run stages wins
+    // over the per-source default.
+    const snap = mappingFromStages(detail?.stages);
+    if (snap) setMapping(snap);
+    else loadMapping(cfg.sourceId);
     setLabelProposals([]);
     setVocabCheck(null);
     setRawProposal("");
     setLabelFieldGuessed(false);
     setMapEvidence(null);
-  }, [cfg.sourceId, loadMapping]);
+    // Snapshot restore is keyed on source/run id, not on detail?.stages
+    // identity: runs polling would otherwise reset the proposals every poll.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cfg.sourceId, loadMapping, detail?.id]);
 
   // Prompt Library (Data → Prompt Library, scope=user): Select-Liste in der
   // Label-Analyse. Leichtes Polling, damit Änderungen auf der Library-Seite
@@ -1122,13 +1172,7 @@ export default function DataRuns() {
 
   const saveMapping = async () => {
     if (!cfg.sourceId || !mapping.text.trim()) return;
-    const payload = {
-      text: mapping.text.trim(),
-      label: mapping.label.trim() || null,
-      spans: mapping.spans.trim() || null,
-      passthrough: mapping.passthrough.split(",").map((s) => s.trim()).filter(Boolean),
-      reference_fields: mapping.referenceFields.split(",").map((s) => s.trim()).filter(Boolean),
-    };
+    const payload = mappingToShape(mapping);
     const res = await fetch(`/api/imports/${cfg.sourceId}/mapping`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -1248,6 +1292,94 @@ export default function DataRuns() {
   const [labelChatSeed, setLabelChatSeed] = useState<{
     n: number; userText: string; assistantText: string;
   } | null>(null);
+
+  // --- Run-bound artifacts: 4.1 field maps + 4.2 label suggestion sets -------
+  type FieldMapEntry = { name: string; data: ReturnType<typeof mappingToShape>; updated_at: string };
+  type SuggestionSetEntry = { name: string; data: { labels: Array<{ label: string; description?: string }> }; updated_at: string };
+  const [fieldMaps, setFieldMaps] = useState<FieldMapEntry[]>([]);
+  const [suggestionSets, setSuggestionSets] = useState<SuggestionSetEntry[]>([]);
+  const [selectedFieldMap, setSelectedFieldMap] = useState("");
+  const [selectedSuggestionSet, setSelectedSuggestionSet] = useState("");
+  const [fieldMapName, setFieldMapName] = useState("");
+  const [suggestionSetName, setSuggestionSetName] = useState("");
+  const [editingSet, setEditingSet] = useState<{ name: string; labels: Array<{ label: string; description?: string }> } | null>(null);
+
+  const loadRunArtifacts = useCallback(() => {
+    if (!runId) {
+      setFieldMaps([]);
+      setSuggestionSets([]);
+      return;
+    }
+    fetch(`/api/data-runs/${runId}/field-maps`)
+      .then((r) => (r.ok ? r.json() : { items: [] }))
+      .then((d: { items?: FieldMapEntry[] }) => setFieldMaps(Array.isArray(d.items) ? d.items : []))
+      .catch(() => {});
+    fetch(`/api/data-runs/${runId}/label-suggestions`)
+      .then((r) => (r.ok ? r.json() : { items: [] }))
+      .then((d: { items?: SuggestionSetEntry[] }) => setSuggestionSets(Array.isArray(d.items) ? d.items : []))
+      .catch(() => {});
+  }, [runId]);
+  useEffect(() => {
+    loadRunArtifacts();
+  }, [loadRunArtifacts]);
+
+  const saveFieldMap = async (name: string) => {
+    if (!runId || !name.trim() || !mapping.text.trim()) return;
+    const res = await fetch(`/api/data-runs/${runId}/field-maps/${encodeURIComponent(name.trim())}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(mappingToShape(mapping)),
+    });
+    setMappingNote(res.ok ? `Field map "${name.trim()}" saved to this run.` : `Saving failed (${res.status}).`);
+    if (res.ok) {
+      setSelectedFieldMap(name.trim());
+      loadRunArtifacts();
+    }
+  };
+  const loadFieldMap = (name: string) => {
+    const entry = fieldMaps.find((m) => m.name === name);
+    if (!entry) return;
+    setMapping(shapeToMapping(entry.data));
+    setSelectedFieldMap(name);
+    setMappingNote(`Field map "${name}" loaded — 4.2 Label Strategy and the run import use it.`);
+  };
+  const deleteFieldMap = async (name: string) => {
+    if (!runId || !name) return;
+    await fetch(`/api/data-runs/${runId}/field-maps/${encodeURIComponent(name)}`, { method: "DELETE" }).catch(() => {});
+    if (selectedFieldMap === name) setSelectedFieldMap("");
+    loadRunArtifacts();
+  };
+  const saveSuggestionSet = async (name: string, labels = labelProposals) => {
+    if (!runId || !name.trim() || labels.length === 0) return;
+    const res = await fetch(`/api/data-runs/${runId}/label-suggestions/${encodeURIComponent(name.trim())}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ labels }),
+    });
+    setActionNote(res.ok ? `Suggestion set "${name.trim()}" saved to this run.` : `Saving failed (${res.status}).`);
+    if (res.ok) {
+      setSelectedSuggestionSet(name.trim());
+      loadRunArtifacts();
+    }
+  };
+  const loadSuggestionSet = (name: string) => {
+    const entry = suggestionSets.find((s) => s.name === name);
+    if (!entry) return;
+    const labels = Array.isArray(entry.data?.labels) ? entry.data.labels : [];
+    setLabelProposals(labels);
+    setSelectedSuggestionSet(name);
+    setEditingSet({ name, labels: labels.map((l) => ({ ...l })) });
+    updateAndPersist("aiLabels", labels.map((l) => l.label).join(", "));
+  };
+  const deleteSuggestionSet = async (name: string) => {
+    if (!runId || !name) return;
+    await fetch(`/api/data-runs/${runId}/label-suggestions/${encodeURIComponent(name)}`, { method: "DELETE" }).catch(() => {});
+    if (selectedSuggestionSet === name) {
+      setSelectedSuggestionSet("");
+      setEditingSet(null);
+    }
+    loadRunArtifacts();
+  };
 
   const fetchLabelProposals = async () => {
     if (!cfg.sourceId || !cfg.providerId) return;
@@ -1966,7 +2098,7 @@ export default function DataRuns() {
     if (!detail) return;
     setBusy(true);
     try {
-      await api.updateDataRun(detail.id, { stages: stagesFromConfig(cfg) });
+      await api.updateDataRun(detail.id, { stages: stagesFromConfig(cfg, mapping) });
       await refresh();
       setResult("Pipeline-Konfiguration gespeichert.");
     } catch (err) {
@@ -1980,7 +2112,7 @@ export default function DataRuns() {
     if (!detail) return;
     setBusy(true);
     try {
-      await api.updateDataRun(detail.id, { stages: stagesFromConfig(cfg) });
+      await api.updateDataRun(detail.id, { stages: stagesFromConfig(cfg, mapping) });
       await executeRun(detail.id);
     } finally {
       setBusy(false);
@@ -2027,15 +2159,95 @@ export default function DataRuns() {
     );
   };
 
-  const sectionCard = (nr: string, title: string, helpId: string, children: React.ReactNode) => (
-    <div className="card">
+  /** Health of a top-level card (1-6) — drives the status dot + badges. */
+  const cardHealth = (nr: string): { mandatory: boolean; health: StageHealth } => {
+    switch (nr) {
+      case "1":
+        return {
+          mandatory: true,
+          health: cfg.sourceId
+            ? { level: "ok", reason: "Source selected." }
+            : { level: "error", reason: "No source selected — the pipeline breaks here." },
+        };
+      case "2":
+        return {
+          mandatory: false,
+          health:
+            cfg.useChunk && mapping.text.trim()
+              ? { level: "warn", reason: "Chunking runs on the raw source text in addition to the mapped import (4.1) — disable chunking or clear the text field to avoid double items." }
+              : { level: "ok", reason: "Pre-processing is optional; config valid." },
+        };
+      case "3":
+        return {
+          mandatory: true,
+          health: cfg.targetComponent
+            ? { level: "ok", reason: "Target schema selected." }
+            : { level: "warn", reason: "No target schema — export heads follow the example types." },
+        };
+      case "4":
+        if (!mapping.text.trim())
+          return { mandatory: true, health: { level: "error", reason: "4.1 Field Mapping: no text field — the import breaks here." } };
+        if (!cfg.providerId)
+          return { mandatory: true, health: { level: "warn", reason: "4.2 Label Strategy: no LLM provider — suggestions and annotation need one." } };
+        return { mandatory: true, health: { level: "ok", reason: "Field mapping and label strategy configured." } };
+      case "5":
+        return {
+          mandatory: false,
+          health: cfg.generatedExamples.trim()
+            ? { level: "ok", reason: "Curated examples saved." }
+            : { level: "warn", reason: "Optional: no curated examples saved yet." },
+        };
+      case "6":
+        return {
+          mandatory: true,
+          health:
+            cfg.targetComponent || cfg.exampleTypes.length > 0
+              ? { level: "ok", reason: "Export config present." }
+              : { level: "warn", reason: "No target schema and no example types — export would be empty." },
+        };
+      default:
+        return { mandatory: true, health: { level: "neutral", reason: "" } };
+    }
+  };
+
+  /** Health of the 4.x sub-stages (4.1 Field Mapping, 4.2 Label Strategy). */
+  const subHealth = (nr: string): StageHealth => {
+    if (nr === "4.1") {
+      return mapping.text.trim()
+        ? { level: "ok", reason: `Text field "${mapping.text}" mapped.` }
+        : { level: "error", reason: "No text field mapped — the import breaks here." };
+    }
+    if (!cfg.providerId)
+      return { level: "warn", reason: "No LLM provider — LLM suggestions unavailable; manual labels still possible." };
+    const labels = cfg.aiLabels.split(",").map((s) => s.trim()).filter(Boolean);
+    if (labels.length === 0 && labelProposals.length === 0)
+      return { level: "warn", reason: "No labels yet — generate suggestions or enter labels manually." };
+    return { level: "ok", reason: `${labels.length > 0 ? labels.length : labelProposals.length} labels configured.` };
+  };
+
+  const healthDot = (h: StageHealth) => (
+    <span
+      className={`dash-stage-dot${h.level === "ok" ? " is-ok" : h.level === "warn" ? " is-warn" : h.level === "error" ? " is-error" : ""}`}
+      title={h.reason}
+    />
+  );
+
+  const sectionCard = (nr: string, title: string, helpId: string, children: React.ReactNode) => {
+    const meta = cardHealth(nr);
+    return (
+    <div className="card" style={{ ["--card-nr" as string]: nr } as React.CSSProperties}>
       <h3 className="card-title">
         <span style={{ color: "var(--color-accent)" }}>{nr}</span> {title}
         <HelpBubble helpId={helpId} />
+        <span className="panel-badges">
+          <span className={meta.mandatory ? "badge-req" : "badge-opt"}>{meta.mandatory ? "Mandatory" : "Optional"}</span>
+          {healthDot(meta.health)}
+        </span>
       </h3>
       {children}
     </div>
-  );
+    );
+  };
 
   /** Current section values in the config-file (snake_case) shape. */
   const stepPayload = (step: string): Record<string, unknown> => {
@@ -2349,6 +2561,31 @@ export default function DataRuns() {
             </h3>
             {dashOpen && (
               <div className="dash-grid">
+                <div className="dash-cell">
+                  <div className="dash-cell-title">Pipeline overview</div>
+                  {([
+                    { nr: "1", title: "Data Input Selection", sub: false },
+                    { nr: "2", title: "Pre-Processing", sub: false },
+                    { nr: "3", title: "Data Output Settings", sub: false },
+                    { nr: "4.1", title: "Field Mapping", sub: true },
+                    { nr: "4.2", title: "Label Strategy", sub: true },
+                    { nr: "5", title: "Examples Curation (Human Check)", sub: false },
+                    { nr: "6", title: "Data Output", sub: false },
+                  ] as const).map((row) => {
+                    const meta = row.sub ? { mandatory: true, health: subHealth(row.nr) } : cardHealth(row.nr);
+                    return (
+                      <div key={row.nr} className={`pipeline-overview-row${row.sub ? " is-sub" : ""}`}>
+                        {healthDot(meta.health)}
+                        <span className="po-title">
+                          <b>{row.nr}</b> {row.title}
+                        </span>
+                        <span className={meta.mandatory ? "badge-req" : "badge-opt"}>
+                          {meta.mandatory ? "Mandatory" : "Optional"}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
                 <div className="dash-cell">
                   <div className="dash-cell-title">Stages</div>
                   {(detail.stages ?? []).map((s, i) => {
@@ -2910,51 +3147,131 @@ export default function DataRuns() {
                 </label>
               </div>
               <div className="config-panel" style={{ marginTop: 8 }}>
-                <h4 className="card-section-title" style={{ margin: 0 }}>Field mapping</h4>
+                <h4 className="panel-heading" style={{ margin: 0, display: "inline" }}>4.1 Field Mapping</h4>
+                <span className="panel-badges">
+                  <span className="badge-req">Mandatory</span>
+                  {healthDot(subHealth("4.1"))}
+                </span>
                 <p className="stat-label" style={{ marginTop: 2 }}>
-                  Defines which source fields take the text, label and spans roles. The
-                  roles follow the target schema from section 3: for text
-                  classification (textcat) the label field is central; for
-                  NER/SpanCat additionally the spans field.
+                  Provides the field roles for 4.2 Label Strategy and for the run import:
+                  which source field carries the text, the label and the spans. Saved
+                  field maps belong to this run; the current mapping is snapshotted into
+                  the run config on save.
                 </p>
+                <div className="field-row" style={{ marginTop: 6, flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+                  <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    <span className="stat-label" style={{ margin: 0 }}>Saved maps</span>
+                    <select
+                      className="select"
+                      value={selectedFieldMap}
+                      onChange={(e) => setSelectedFieldMap(e.target.value)}
+                      disabled={fieldMaps.length === 0}
+                      style={{ width: 180 }}
+                    >
+                      <option value="">— none —</option>
+                      {fieldMaps.map((m) => (
+                        <option key={m.name} value={m.name}>{m.name}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <button className="button" onClick={() => loadFieldMap(selectedFieldMap)} disabled={!selectedFieldMap}>Load</button>
+                  <button className="button button-danger" onClick={() => void deleteFieldMap(selectedFieldMap)} disabled={!selectedFieldMap}>Delete</button>
+                  <input
+                    className="input"
+                    style={{ width: 160 }}
+                    placeholder="New map name"
+                    value={fieldMapName}
+                    onChange={(e) => setFieldMapName(e.target.value)}
+                  />
+                  <button
+                    className="button button-primary"
+                    onClick={() => void saveFieldMap(fieldMapName)}
+                    disabled={!fieldMapName.trim() || !mapping.text.trim() || !runId}
+                    title="Saves the current mapping as a named field map of this run"
+                  >
+                    Save as map
+                  </button>
+                </div>
+                <details style={{ marginTop: 6 }} open>
+                  <summary style={{ cursor: "pointer", fontSize: 12 }}>
+                    <b>Mapping table</b> — view and edit the field roles
+                  </summary>
+                  <table className="table" style={{ marginTop: 6 }}>
+                    <thead>
+                      <tr><th>Role</th><th>Source field</th><th>Hint</th></tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td><b>Text</b> (mandatory)</td>
+                        <td>
+                          <input
+                            className={`input${suggestedFields.has("text") ? " is-suggested" : ""}`}
+                            style={{ width: 220 }}
+                            placeholder="Text field (e.g. sentence)"
+                            value={mapping.text}
+                            onChange={(e) => { setSuggestedFields((prev) => { const n = new Set(prev); n.delete("text"); return n; }); setMapping({ ...mapping, text: e.target.value }); }}
+                          />
+                        </td>
+                        <td className="stat-label">Item text for the import and annotation</td>
+                      </tr>
+                      <tr>
+                        <td><b>Label</b> (optional)</td>
+                        <td>
+                          <input
+                            className={`input${suggestedFields.has("label") ? " is-suggested" : ""}`}
+                            style={{ width: 220 }}
+                            placeholder="Label field (optional)"
+                            value={mapping.label}
+                            onChange={(e) => { setSuggestedFields((prev) => { const n = new Set(prev); n.delete("label"); return n; }); setMapping({ ...mapping, label: e.target.value }); }}
+                          />
+                        </td>
+                        <td className="stat-label">Class label — central for textcat, feeds 4.2</td>
+                      </tr>
+                      {(cfg.targetComponent === "ner" || cfg.targetComponent === "spancat" || !cfg.targetComponent) && (
+                        <tr>
+                          <td><b>Spans</b> (optional)</td>
+                          <td>
+                            <input
+                              className="input"
+                              style={{ width: 220 }}
+                              placeholder="Spans field (optional, [start,end,label])"
+                              value={mapping.spans}
+                              onChange={(e) => setMapping({ ...mapping, spans: e.target.value })}
+                            />
+                          </td>
+                          <td className="stat-label">Span annotations for NER/SpanCat</td>
+                        </tr>
+                      )}
+                      <tr>
+                        <td><b>Passthrough</b></td>
+                        <td>
+                          <input
+                            className="input"
+                            style={{ width: 240 }}
+                            placeholder="Passthrough fields (comma-separated)"
+                            value={mapping.passthrough}
+                            onChange={(e) => setMapping({ ...mapping, passthrough: e.target.value })}
+                          />
+                        </td>
+                        <td className="stat-label">Fields carried through unchanged</td>
+                      </tr>
+                      <tr>
+                        <td><b>Reference</b></td>
+                        <td>
+                          <input
+                            className="input"
+                            style={{ width: 240 }}
+                            placeholder="Reference fields (comma-separated, e.g. parent, category)"
+                            value={mapping.referenceFields}
+                            onChange={(e) => setMapping({ ...mapping, referenceFields: e.target.value })}
+                          />
+                        </td>
+                        <td className="stat-label">Hierarchy/context — never item text</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </details>
                 <div className="field-row" style={{ marginTop: 6, flexWrap: "wrap", gap: 8 }}>
-                  <input
-                    className={`input${suggestedFields.has("text") ? " is-suggested" : ""}`}
-                    style={{ width: 220 }}
-                    placeholder="Text field (e.g. sentence)"
-                    value={mapping.text}
-                    onChange={(e) => { setSuggestedFields((prev) => { const n = new Set(prev); n.delete("text"); return n; }); setMapping({ ...mapping, text: e.target.value }); }}
-                  />
-                  <input
-                    className={`input${suggestedFields.has("label") ? " is-suggested" : ""}`}
-                    style={{ width: 220 }}
-                    placeholder="Label field (optional)"
-                    value={mapping.label}
-                    onChange={(e) => { setSuggestedFields((prev) => { const n = new Set(prev); n.delete("label"); return n; }); setMapping({ ...mapping, label: e.target.value }); }}
-                  />
-                  {(cfg.targetComponent === "ner" || cfg.targetComponent === "spancat" || !cfg.targetComponent) && (
-                    <input
-                      className="input"
-                      style={{ width: 220 }}
-                      placeholder="Spans field (optional, [start,end,label])"
-                      value={mapping.spans}
-                      onChange={(e) => setMapping({ ...mapping, spans: e.target.value })}
-                    />
-                  )}
-                  <input
-                    className="input"
-                    style={{ width: 240 }}
-                    placeholder="Passthrough fields (comma-separated)"
-                    value={mapping.passthrough}
-                    onChange={(e) => setMapping({ ...mapping, passthrough: e.target.value })}
-                  />
-                  <input
-                    className="input"
-                    style={{ width: 240 }}
-                    placeholder="Reference fields (comma-separated, e.g. parent, category)"
-                    value={mapping.referenceFields}
-                    onChange={(e) => setMapping({ ...mapping, referenceFields: e.target.value })}
-                  />
                   <button
                     className="button"
                     onClick={() => void suggestMapping()}
@@ -2976,8 +3293,12 @@ export default function DataRuns() {
                       Revert
                     </button>
                   )}
-                  <button className="button button-primary" onClick={() => void saveMapping()}>
-                    Save mapping
+                  <button
+                    className="button button-primary"
+                    onClick={() => void saveMapping()}
+                    title="Stores the mapping as the default for all runs of this source"
+                  >
+                    Save as source default
                   </button>
                 </div>
                 {mappingNote && <p className="stat-label" style={{ marginTop: 4 }}>{mappingNote}</p>}
@@ -2994,12 +3315,20 @@ export default function DataRuns() {
                 )}
               </div>
               <div className="config-panel" style={{ marginTop: 8 }}>
-                <b style={{ fontSize: 13 }}>
-                  Label strategy <HelpBubble helpId="pipeline.labels" />
-                </b>
+                <h4 className="panel-heading" style={{ margin: 0, display: "inline" }}>4.2 Label Strategy</h4>
+                <HelpBubble helpId="pipeline.labels" />
+                <span className="panel-badges">
+                  <span className="badge-req">Mandatory</span>
+                  {healthDot(subHealth("4.2"))}
+                </span>
                 <span className="stat-label" style={{ marginLeft: 8, fontWeight: 600 }}>
                   Multi-Label: {isMultiLabel(cfg) ? "active" : "inactive (textcat only)"}
                 </span>
+                <p className="stat-label" style={{ marginTop: 2 }}>
+                  Uses the field map from 4.1 Field Mapping — current roles: text &quot;{mapping.text || "—"}&quot;,
+                  label &quot;{mapping.label || "—"}&quot;, reference &quot;{mapping.referenceFields || "—"}&quot;.
+                  Load a saved map in 4.1 to switch.
+                </p>
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   How the label vocabulary is determined — derived deterministically from the imported dataset, entered manually, or proposed by the LLM from the source sample.
                 </p>
@@ -3121,6 +3450,99 @@ export default function DataRuns() {
                 {labelMode === "llm" && labelProposals.length > 0 && (
                   <div style={{ marginTop: 8 }}>
                     <h4 className="card-section-title" style={{ margin: 0 }}>LLM suggestions</h4>
+                    <div className="field-row" style={{ gap: 8, marginTop: 4, flexWrap: "wrap", alignItems: "center" }}>
+                      <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                        <span className="stat-label" style={{ margin: 0 }}>Saved sets</span>
+                        <select
+                          className="select"
+                          value={selectedSuggestionSet}
+                          onChange={(e) => setSelectedSuggestionSet(e.target.value)}
+                          disabled={suggestionSets.length === 0}
+                          style={{ width: 180 }}
+                        >
+                          <option value="">— none —</option>
+                          {suggestionSets.map((s) => (
+                            <option key={s.name} value={s.name}>{s.name}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <button className="button" onClick={() => loadSuggestionSet(selectedSuggestionSet)} disabled={!selectedSuggestionSet}>Load</button>
+                      <button className="button button-danger" onClick={() => void deleteSuggestionSet(selectedSuggestionSet)} disabled={!selectedSuggestionSet}>Delete</button>
+                      <input
+                        className="input"
+                        style={{ width: 160 }}
+                        placeholder="New set name"
+                        value={suggestionSetName}
+                        onChange={(e) => setSuggestionSetName(e.target.value)}
+                      />
+                      <button
+                        className="button button-primary"
+                        onClick={() => void saveSuggestionSet(suggestionSetName)}
+                        disabled={!suggestionSetName.trim() || labelProposals.length === 0 || !runId}
+                        title="Saves the current suggestions as a named set of this run"
+                      >
+                        Save set
+                      </button>
+                    </div>
+                    {editingSet && (
+                      <details style={{ marginTop: 6 }} open>
+                        <summary style={{ cursor: "pointer", fontSize: 12 }}>
+                          <b>Suggestion set &quot;{editingSet.name}&quot;</b> — view and edit
+                        </summary>
+                        <table className="table" style={{ marginTop: 6 }}>
+                          <thead>
+                            <tr><th>#</th><th>Label</th><th>Description</th></tr>
+                          </thead>
+                          <tbody>
+                            {editingSet.labels.map((l, i) => (
+                              <tr key={`${l.label}-${i}`}>
+                                <td>{i + 1}</td>
+                                <td>
+                                  <input
+                                    className="input"
+                                    value={l.label}
+                                    onChange={(e) =>
+                                      setEditingSet((prev) =>
+                                        prev
+                                          ? { ...prev, labels: prev.labels.map((x, j) => (j === i ? { ...x, label: e.target.value } : x)) }
+                                          : prev,
+                                      )
+                                    }
+                                  />
+                                </td>
+                                <td>
+                                  <input
+                                    className="input"
+                                    value={l.description ?? ""}
+                                    onChange={(e) =>
+                                      setEditingSet((prev) =>
+                                        prev
+                                          ? { ...prev, labels: prev.labels.map((x, j) => (j === i ? { ...x, description: e.target.value } : x)) }
+                                          : prev,
+                                      )
+                                    }
+                                  />
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                        <div className="field-row" style={{ gap: 8, marginTop: 6 }}>
+                          <button
+                            className="button button-primary"
+                            onClick={() => {
+                              if (!editingSet) return;
+                              setLabelProposals(editingSet.labels);
+                              updateAndPersist("aiLabels", editingSet.labels.map((l) => l.label).join(", "));
+                              void saveSuggestionSet(editingSet.name, editingSet.labels);
+                            }}
+                          >
+                            Save changes
+                          </button>
+                          <button className="button button-ghost" onClick={() => setEditingSet(null)}>Close</button>
+                        </div>
+                      </details>
+                    )}
                     <div className="example-types-grid" style={{ marginTop: 4 }}>
                       {labelProposals.map((p, i) => (
                         <label key={`${p.label}-${i}`} style={{ display: "flex", gap: 6, alignItems: "center" }}>
@@ -3137,7 +3559,7 @@ export default function DataRuns() {
                             }
                           />
                           <span>
-                            <b style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>{p.label}</b>
+                            <b style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>{i + 1}. {p.label}</b>
                             {p.description && <span className="stat-label"> — {p.description}</span>}
                           </span>
                         </label>

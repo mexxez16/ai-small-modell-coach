@@ -7,6 +7,7 @@ pub mod settings;
 pub mod vibe;
 pub mod workers;
 pub mod prompts;
+pub mod run_artifacts;
 pub mod ws;
 
 /// Stage-config key under which a saved user prompt reaches Stage 4 annotation.

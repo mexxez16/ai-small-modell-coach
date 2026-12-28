@@ -322,6 +322,16 @@ fn build_router(state: AppState) -> Router {
                 .delete(routes::dataruns::delete_data_run),
         )
         .route("/api/data-runs/{id}/execute", post(routes::dataruns::execute_data_run))
+        .route("/api/data-runs/{id}/field-maps", get(routes::run_artifacts::list_field_maps))
+        .route(
+            "/api/data-runs/{id}/field-maps/{name}",
+            put(routes::run_artifacts::put_field_map).delete(routes::run_artifacts::delete_field_map),
+        )
+        .route("/api/data-runs/{id}/label-suggestions", get(routes::run_artifacts::list_label_suggestions))
+        .route(
+            "/api/data-runs/{id}/label-suggestions/{name}",
+            put(routes::run_artifacts::put_label_suggestion).delete(routes::run_artifacts::delete_label_suggestion),
+        )
         .route("/api/datasets/{id}/export/{head}", get(routes::dataruns::get_export_artifact))
         .route("/api/datasets/{id}/export/{head}/path", get(routes::dataruns::get_export_artifact_path))
         .route("/api/data-runs/{id}/log-file", get(routes::dataruns::get_run_log_file))

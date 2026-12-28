@@ -1519,3 +1519,49 @@ a:hover {
 
 /* Sidebar hide: collapse the reserved grid column when navHidden */
 .app-shell[data-nav-hidden="true"] { --sidebar-width: 0px; }
+
+/* --- Pipeline sub-numbering, panel headings, stage badges (4.1/4.2 rework) --- */
+
+/* Larger, uniform, theme-readable headings for numbered sub-panels (4.1, 4.2). */
+.panel-heading {
+  font-size: var(--text-md);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--color-text);
+  margin: 10px 0 4px;
+}
+
+/* Mandatory/optional + health badges next to card and panel titles. */
+.panel-badges { display: inline-flex; gap: 6px; align-items: center; margin-left: 10px; vertical-align: middle; }
+.badge-req, .badge-opt {
+  display: inline-block; padding: 1px 7px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
+  border: 1px solid var(--color-border, #d0d7de);
+}
+.badge-req { color: var(--color-accent); border-color: var(--color-accent); }
+.badge-opt { color: var(--color-text-faint); }
+
+/* Automatic sub-numbering of config panels (2.1, 2.2, ...): only cards that
+   carry --card-nr (set by sectionCard) participate; nested panels and panels
+   with an explicit .panel-heading keep their own number. */
+.card { counter-reset: cfgpanel; }
+.card[style*="--card-nr"] .config-panel { counter-increment: cfgpanel; }
+.card[style*="--card-nr"] .config-panel::before {
+  content: var(--card-nr) "." counter(cfgpanel);
+  display: block;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-accent);
+  margin-bottom: 2px;
+}
+.card[style*="--card-nr"] .config-panel .config-panel { counter-increment: none; }
+.card[style*="--card-nr"] .config-panel .config-panel::before { content: none; }
+.card[style*="--card-nr"] .config-panel:has(.panel-heading)::before { content: none; }
+
+/* Pipeline overview rows in the run dashboard. */
+.pipeline-overview-row { display: flex; align-items: center; gap: 6px; font-size: 12px; padding: 1px 0; }
+.pipeline-overview-row.is-sub { padding-left: 18px; }
+.pipeline-overview-row .po-title { flex: 1 1 auto; }

@@ -1024,13 +1024,22 @@ async fn stage_ai_annotate(
     // Inject the mapped source-field names into the prompt template: the
     // user's instruction can reference {text_field} / {label_field} and the
     // placeholders render as the actual field names chosen in step 1.
-    let base_instruction = match crate::routes::import_mapping::load_mapping(
-        state,
-        config
-            .get("source_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default(),
-    ) {
+    // Field mapping: the run's own snapshot (4.1, stored in the stage config)
+    // wins over the per-source default — same precedence as
+    // stage_structured_import, so import and annotation never disagree.
+    let annotate_mapping = config
+        .get("mapping")
+        .and_then(|m| serde_json::from_value::<crate::routes::import_mapping::FieldMapping>(m.clone()).ok())
+        .or_else(|| {
+            crate::routes::import_mapping::load_mapping(
+                state,
+                config
+                    .get("source_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default(),
+            )
+        });
+    let base_instruction = match annotate_mapping {
         Some(m) if !m.text.is_empty() => base_instruction
             .replace("{text_field}", &m.text)
             .replace("{label_field}", m.label.as_deref().unwrap_or("")),
