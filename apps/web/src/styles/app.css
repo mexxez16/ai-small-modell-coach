@@ -1542,24 +1542,14 @@ a:hover {
 .badge-req { color: var(--color-accent); border-color: var(--color-accent); }
 .badge-opt { color: var(--color-text-faint); }
 
-/* Automatic sub-numbering of config panels (2.1, 2.2, ...): only cards that
-   carry --card-nr (set by sectionCard) participate; nested panels and panels
-   with an explicit .panel-heading keep their own number. */
-.card { counter-reset: cfgpanel; }
-.card[style*="--card-nr"] .config-panel { counter-increment: cfgpanel; }
-.card[style*="--card-nr"] .config-panel::before {
-  content: var(--card-nr) "." counter(cfgpanel);
-  display: block;
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+/* Explicit sub-number prefix inside panel titles (1.1, 2.1, 4.3, ...). */
+.panel-subnr {
   color: var(--color-accent);
-  margin-bottom: 2px;
+  font-weight: 700;
+  margin-right: 6px;
+  font-size: 0.92em;
+  letter-spacing: 0.02em;
 }
-.card[style*="--card-nr"] .config-panel .config-panel { counter-increment: none; }
-.card[style*="--card-nr"] .config-panel .config-panel::before { content: none; }
-.card[style*="--card-nr"] .config-panel:has(.panel-heading)::before { content: none; }
 
 /* Pipeline overview rows in the run dashboard. */
 .pipeline-overview-row { display: flex; align-items: center; gap: 6px; font-size: 12px; padding: 1px 0; }

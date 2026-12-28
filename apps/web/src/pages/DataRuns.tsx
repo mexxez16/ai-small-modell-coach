@@ -2235,7 +2235,7 @@ export default function DataRuns() {
   const sectionCard = (nr: string, title: string, helpId: string, children: React.ReactNode) => {
     const meta = cardHealth(nr);
     return (
-    <div className="card" style={{ ["--card-nr" as string]: nr } as React.CSSProperties}>
+    <div className="card">
       <h3 className="card-title">
         <span style={{ color: "var(--color-accent)" }}>{nr}</span> {title}
         <HelpBubble helpId={helpId} />
@@ -2562,7 +2562,7 @@ export default function DataRuns() {
             {dashOpen && (
               <div className="dash-grid">
                 <div className="dash-cell">
-                  <div className="dash-cell-title">Pipeline overview</div>
+                  <div className="dash-cell-title">Stages</div>
                   {([
                     { nr: "1", title: "Data Input Selection", sub: false },
                     { nr: "2", title: "Pre-Processing", sub: false },
@@ -2585,9 +2585,12 @@ export default function DataRuns() {
                       </div>
                     );
                   })}
-                </div>
-                <div className="dash-cell">
-                  <div className="dash-cell-title">Stages</div>
+                  <div
+                    className="dash-stage-row"
+                    style={{ color: "var(--color-text-faint)", fontSize: 10.5, marginTop: 8, marginBottom: 2, textTransform: "uppercase", letterSpacing: "0.06em" }}
+                  >
+                    Executed stages
+                  </div>
                   {(detail.stages ?? []).map((s, i) => {
                     const done = Boolean(
                       (detail.results as Record<string, unknown> | undefined)?.[`stage_${i}_${s.kind}`],
@@ -2745,7 +2748,7 @@ export default function DataRuns() {
                 </p>
               )}
               <div className="config-panel" style={{ marginTop: 6 }}>
-                <b>Source format (xlsx/csv → JSON)</b>
+                <b><span className="panel-subnr">1.1</span>Source format (xlsx/csv → JSON)</b>
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   Excel/text tables are converted once into a JSON source and set as
                   the source — the pipeline then works exclusively with JSON.
@@ -2776,7 +2779,7 @@ export default function DataRuns() {
             <>
             <>
               <div className="config-panel" style={{ marginTop: 6 }}>
-                <b>File length analysis (deterministic)</b>
+                <b><span className="panel-subnr">2.1</span>File length analysis (deterministic)</b>
                 {fileStats ? (
                   <p className="stat-label" style={{ marginTop: 2 }}>
                     {fileStats.file}: {fileStats.chars.toLocaleString()} chars ({fileStats.bytes.toLocaleString()} B) · {fileStats.rows} rows ·
@@ -2792,7 +2795,7 @@ export default function DataRuns() {
                 )}
               </div>
               <div className="config-panel" style={{ marginTop: 6 }}>
-                <b>LLM file analysis</b>
+                <b><span className="panel-subnr">2.2</span>LLM file analysis</b>
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   Optional: the LLM reads the whole source file (chunked when it exceeds the
                   context window, then map-reduce) and summarizes schema, label candidates and
@@ -2827,7 +2830,7 @@ export default function DataRuns() {
                 )}
               </div>
               <div className="config-panel" style={{ marginTop: 6 }}>
-                <b>Pre-Processing-Optionen</b>
+                <b><span className="panel-subnr">2.3</span>Pre-processing options</b>
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   Deterministic transformations before chunking. Only runs when the run has a current source file (step 1).
                 </p>
@@ -2917,7 +2920,7 @@ export default function DataRuns() {
               </div>
               <div className="config-panel" style={{ marginTop: 6 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <b>Chunking</b>
+                  <b><span className="panel-subnr">2.4</span>Chunking</b>
                   <label style={{ display: "flex", alignItems: "center", gap: 5, fontWeight: 400 }}>
                     <input
                       type="checkbox"
@@ -2987,7 +2990,7 @@ export default function DataRuns() {
             <>
             <>
               <div className="config-panel">
-                <b>Target schema (variant A: one schema per run)</b>
+                <b><span className="panel-subnr">3.1</span>Target schema (variant A: one schema per run)</b>
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   The target schema determines the export format (cats/spans/ents) and
                   the spaCy pipeline in the config.cfg. Without a schema, the
@@ -3067,7 +3070,7 @@ export default function DataRuns() {
                 )}
               </div>
               <div className="config-panel" style={{ marginTop: 6 }}>
-                <b>Example types (export heads) <HelpBubble helpId="pipeline.example_types" /></b>
+                <b><span className="panel-subnr">3.2</span>Example types (export heads) <HelpBubble helpId="pipeline.example_types" /></b>
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   Selected types determine the export heads: type (examples),
                   relevance (negative/contrastive), relation (triplet pairs with
@@ -3757,7 +3760,7 @@ export default function DataRuns() {
               </div>
               <div className="config-panel" style={{ marginTop: 8 }}>
                 <h4 className="card-section-title" style={{ margin: 0 }}>
-                  Edit prompt template <HelpBubble helpId="pipeline.prompt" />
+                  <span className="panel-subnr">4.3</span>Edit prompt template <HelpBubble helpId="pipeline.prompt" />
                 </h4>
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   Placeholders: {"{labels}"} and {"{text}"} are replaced during
@@ -3818,7 +3821,7 @@ export default function DataRuns() {
                 </label>
               </div>
     <div className="config-panel" style={{ marginBottom: 10 }}>
-      <b style={{ fontSize: 13 }}>Generate/extract training examples via LLM</b>
+      <b style={{ fontSize: 13 }}><span className="panel-subnr">5.1</span>Generate/extract training examples via LLM</b>
       <div className="field-row" style={{ flexWrap: "wrap", gap: 12, marginTop: 6, alignItems: "center" }}>
         <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
           <input type="radio" checked={genExMode === "extract"} onChange={() => setGenExMode("extract")} />
@@ -3912,7 +3915,7 @@ export default function DataRuns() {
                 <div className="config-panel" style={{ marginTop: 0 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <b>
-                      Create split <HelpBubble helpId="train-data.create-split" />
+                      <span className="panel-subnr">6.1</span>Create split <HelpBubble helpId="train-data.create-split" />
                     </b>
                     <span className="stat-label">stratified train/dev assignment over approved items</span>
                     <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
@@ -3961,7 +3964,7 @@ export default function DataRuns() {
               )}
               {detail.dataset_id && (
                 <>
-                <h4 className="card-section-title">SpaCy training files (generated on request)</h4>
+                <h4 className="card-section-title"><span className="panel-subnr">6.2</span>SpaCy training files (generated on request)</h4>
                 <div className="config-panel">
                 <table className="table" style={{ marginBottom: 0 }}>
                   <thead>
@@ -4014,7 +4017,7 @@ export default function DataRuns() {
                 if (heads.length === 0) return null;
                 return (
                   <>
-                  <h4 className="card-section-title">Export artifacts (JSONL)</h4>
+                  <h4 className="card-section-title"><span className="panel-subnr">6.3</span>Export artifacts (JSONL)</h4>
                   <div className="config-panel">
                   <table className="table" style={{ marginBottom: 0 }}>
                     <thead>
