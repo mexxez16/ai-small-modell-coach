@@ -560,7 +560,7 @@ pub async fn map_labels(
         .ok_or_else(|| {
             coach_core::CoreError::InvalidQuery(format!("unknown provider {}", body.provider_id))
         })?;
-    let system = "You map proposed labels onto an existing vocabulary from a data file. Respond ONLY with JSON: {\"mapping\": [{\"proposed\": \"<label>\", \"target\": \"<existing label or null>\", \"action\": \"map\"|\"drop\"}]}. Use target=null + action=\"drop\" when the proposal has no counterpart in the vocabulary. Never invent targets outside the given vocabulary.";
+    let system = crate::routes::prompts::builtin_content("builtin-map-labels", crate::routes::assistant::MAP_LABELS_SYSTEM.to_string());
     let user = format!(
         "Existing vocabulary (from the file):\n{}\n\nProposed labels:\n{}",
         body.vocabulary.join("\n"),
@@ -598,7 +598,7 @@ pub async fn update_proposals(
         .ok_or_else(|| {
             coach_core::CoreError::InvalidQuery(format!("unknown provider {}", body.provider_id))
         })?;
-    let system = "You revise a label-vocabulary proposal JSON according to the user's decisions. Respond ONLY with the updated JSON object of the same shape: {\"labels\": [{\"label\": ..., \"description\": ...}, ...]}. Apply the mapping exactly: mapped proposals take the target label name, dropped proposals are removed, kept-as-new proposals stay unchanged, and all add_missing labels are appended (with a short description if derivable, else empty). Never invent labels outside vocabulary ∪ kept-new ∪ add_missing.";
+    let system = crate::routes::prompts::builtin_content("builtin-revise-labels", crate::routes::assistant::REVISE_LABELS_SYSTEM.to_string());
     let user = format!(
         "Current raw proposal:\n{}\n\nUser decisions (mapping proposed->target, null=drop):\n{}\n\nLabels to add:\n{}\n\nExisting file vocabulary:\n{}",
         body.raw,
@@ -1702,9 +1702,9 @@ fn build_mapping_llm_prompts(
     let pcfg = crate::pipeline_config::PipelineConfig::load(data_dir);
     let evidence = schema_evidence(&root, pcfg.schema_sample_cap());
     let rows = collect_rows(&root);
-    let budget = 60_000usize;
+    let budget = pcfg.mapping.excerpt_budget;
     let excerpt = excerpt_strategic(doc_content, budget);
-    let system = "You are a Machine Learning Engineer preparing a data import. Analyze the source file below and propose a FIELD MAPPING: which field holds the item text, which holds the class label (if any), which holds span annotations, which fields to pass through, and which are reference/context fields (hierarchy like parent/category). Choose EXACT field names from the schema evidence. Respond ONLY with JSON: {\"mapping\": {\"text\": \"…\", \"label\": \"…\"|null, \"spans\": \"…\"|null, \"spans_key\": \"…\"|null, \"passthrough\": [...], \"reference_fields\": [...]}, \"notes\": \"…\"}. label=null when the data has no label field. reference_fields carry hierarchy/context — never the item text.".to_string();
+    let system = crate::routes::prompts::builtin_content("builtin-suggest-mapping", crate::routes::assistant::SUGGEST_MAPPING_SYSTEM.to_string());
     let user = format!(
         "File: {} ({} chars, {} row objects).\n\nSchema evidence (object keys with distinct counts and sample values):\n{}\n\nContent excerpt ({} of {} chars):\n{}\n\nAdditional instruction:\n{}",
         doc_name,
@@ -1791,7 +1791,7 @@ pub async fn suggest_mapping_llm_preview(
 }
 
 /// `POST /api/imports/{source_id}/analyze-file` — M6: optional LLM analysis of
-/// the whole file in Pre-Processing. The file is chunked (~8k chars, max 8
+/// the whole file in Pre-Processing. The file is chunked (chunk size from pipeline config, max 8
 /// chunks), each chunk summarized, then a reduce call produces the overall
 /// analysis. Map-reduce so the LLM sees the whole file even when it exceeds
 /// the context window.
@@ -1812,6 +1812,7 @@ pub async fn analyze_file(
         .ok_or_else(|| {
             coach_core::CoreError::InvalidQuery(format!("unknown provider {}", body.provider_id))
         })?;
+    let pcfg = crate::pipeline_config::PipelineConfig::load(&state.data_dir);
     let rows = {
         let root: Value = serde_json::from_str(&doc.content).unwrap_or(Value::Null);
         collect_rows(&root)
@@ -1822,7 +1823,7 @@ pub async fn analyze_file(
         let mut cur = String::new();
         for r in &rows {
             let line = format!("- {}", serde_json::to_string(r).unwrap_or_default());
-            if cur.len() + line.len() > 8000 && !cur.is_empty() {
+            if cur.len() + line.len() > pcfg.mapping.analysis_chunk_chars && !cur.is_empty() {
                 out.push(std::mem::take(&mut cur));
             }
             cur.push_str(&line);
@@ -1837,13 +1838,13 @@ pub async fn analyze_file(
         let mut out: Vec<String> = Vec::new();
         let mut start = 0usize;
         while start < text.len() && out.len() < 8 {
-            let end = (start + 8000).min(text.len());
+            let end = (start + pcfg.mapping.analysis_chunk_chars).min(text.len());
             out.push(text[start..end].to_string());
             start = end;
         }
         out
     };
-    let chunk_sys = "You are a data analyst. Summarize this chunk of a data file in 3-6 bullet points: structure, fields, value patterns, candidate label fields, quirks. Plain text, no JSON.";
+    let chunk_sys = crate::routes::prompts::builtin_content("builtin-analyze-chunk", crate::routes::assistant::ANALYZE_CHUNK_SYSTEM.to_string());
     let mut summaries: Vec<String> = Vec::new();
     for chunk in chunks.iter().take(8) {
         let messages = vec![
@@ -1854,7 +1855,7 @@ pub async fn analyze_file(
             summaries.push(text);
         }
     }
-    let reduce_sys = "You are a data analyst. Below are per-chunk summaries of ONE data file. Produce the overall file analysis: format, schema (fields + roles), label vocabulary candidates with counts, hierarchy/reference fields, data-quality issues, and a recommended field mapping. Plain text with short sections.";
+    let reduce_sys = crate::routes::prompts::builtin_content("builtin-analyze-reduce", crate::routes::assistant::ANALYZE_REDUCE_SYSTEM.to_string());
     let reduce_user = summaries
         .iter()
         .enumerate()

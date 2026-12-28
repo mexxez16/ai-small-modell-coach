@@ -26,9 +26,20 @@ pub struct PreprocCfg {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct MappingCfg {
+    /// Character budget for the content excerpt in the 4.1 mapping-suggestion
+    /// prompt (suggest-mapping-llm).
+    pub excerpt_budget: usize,
+    /// Character chunk size for the whole-file LLM analysis (analyze-file).
+    pub analysis_chunk_chars: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PipelineConfig {
     pub suggest: SuggestCfg,
     pub preprocessing: PreprocCfg,
+    pub mapping: MappingCfg,
 }
 
 impl Default for PipelineConfig {
@@ -41,6 +52,10 @@ impl Default for PipelineConfig {
             },
             preprocessing: PreprocCfg {
                 context_safety_factor: 0.6,
+            },
+            mapping: MappingCfg {
+                excerpt_budget: 60_000,
+                analysis_chunk_chars: 8_000,
             },
         }
     }
@@ -55,6 +70,12 @@ impl Default for SuggestCfg {
 impl Default for PreprocCfg {
     fn default() -> Self {
         PipelineConfig::default().preprocessing
+    }
+}
+
+impl Default for MappingCfg {
+    fn default() -> Self {
+        PipelineConfig::default().mapping
     }
 }
 

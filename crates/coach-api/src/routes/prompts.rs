@@ -194,6 +194,61 @@ fn builtin_prompts() -> Vec<SavedPrompt> {
         overridden: false,
     });
 
+    // 6) Label-vocabulary mapping call (map-labels).
+    out.push(SavedPrompt {
+        id: "builtin-map-labels".into(),
+        name: "Map labels onto vocabulary (fixed)".into(),
+        scope: "system".into(),
+        purpose: "Pipeline: 4 Data Processing. System prompt of the map-labels call that maps proposed labels onto the file's existing vocabulary.".into(),
+        content: crate::routes::assistant::MAP_LABELS_SYSTEM.to_string(),
+        updated_at: String::new(),
+        overridden: false,
+    });
+
+    // 7) Label-vocabulary revision call (revise-labels).
+    out.push(SavedPrompt {
+        id: "builtin-revise-labels".into(),
+        name: "Revise label vocabulary (fixed)".into(),
+        scope: "system".into(),
+        purpose: "Pipeline: 4 Data Processing. System prompt of the revise-labels call that applies the user's mapping decisions to a raw proposal JSON.".into(),
+        content: crate::routes::assistant::REVISE_LABELS_SYSTEM.to_string(),
+        updated_at: String::new(),
+        overridden: false,
+    });
+
+    // 8) Field-mapping suggestion (4.1, suggest-mapping-llm).
+    out.push(SavedPrompt {
+        id: "builtin-suggest-mapping".into(),
+        name: "Field-mapping suggestion (fixed)".into(),
+        scope: "system".into(),
+        purpose: "Pipeline: 4 Data Processing, 4.1 Field Mapping. System prompt of the suggest-mapping-llm call that proposes the field roles (text/label/spans/passthrough/reference).".into(),
+        content: crate::routes::assistant::SUGGEST_MAPPING_SYSTEM.to_string(),
+        updated_at: String::new(),
+        overridden: false,
+    });
+
+    // 9) Whole-file analysis, chunk step (analyze-file, map step).
+    out.push(SavedPrompt {
+        id: "builtin-analyze-chunk".into(),
+        name: "File analysis chunk prompt (fixed)".into(),
+        scope: "system".into(),
+        purpose: "Pipeline: 2 Pre-Processing. System prompt for one chunk of the whole-file LLM analysis (analyze-file).".into(),
+        content: crate::routes::assistant::ANALYZE_CHUNK_SYSTEM.to_string(),
+        updated_at: String::new(),
+        overridden: false,
+    });
+
+    // 10) Whole-file analysis, reduce step (analyze-file).
+    out.push(SavedPrompt {
+        id: "builtin-analyze-reduce".into(),
+        name: "File analysis reduce prompt (fixed)".into(),
+        scope: "system".into(),
+        purpose: "Pipeline: 2 Pre-Processing. System prompt of the reduce step that merges the per-chunk summaries into the overall file analysis.".into(),
+        content: crate::routes::assistant::ANALYZE_REDUCE_SYSTEM.to_string(),
+        updated_at: String::new(),
+        overridden: false,
+    });
+
     out
 }
 

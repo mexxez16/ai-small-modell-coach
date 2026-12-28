@@ -1315,7 +1315,11 @@ export default function DataRuns() {
   };
   const deleteFieldMap = async (name: string) => {
     if (!runId || !name) return;
-    await fetch(`/api/data-runs/${runId}/field-maps/${encodeURIComponent(name)}`, { method: "DELETE" }).catch(() => {});
+    const res = await fetch(`/api/data-runs/${runId}/field-maps/${encodeURIComponent(name)}`, { method: "DELETE" }).catch(() => null);
+    if (!res || !res.ok) {
+      setError(`Deleting field map "${name}" failed${res ? ` (HTTP ${res.status})` : " (network error)"}.`);
+      return;
+    }
     if (selectedFieldMap === name) setSelectedFieldMap("");
     loadRunArtifacts();
   };
@@ -1343,7 +1347,11 @@ export default function DataRuns() {
   };
   const deleteSuggestionSet = async (name: string) => {
     if (!runId || !name) return;
-    await fetch(`/api/data-runs/${runId}/label-suggestions/${encodeURIComponent(name)}`, { method: "DELETE" }).catch(() => {});
+    const res = await fetch(`/api/data-runs/${runId}/label-suggestions/${encodeURIComponent(name)}`, { method: "DELETE" }).catch(() => null);
+    if (!res || !res.ok) {
+      setError(`Deleting suggestion set "${name}" failed${res ? ` (HTTP ${res.status})` : " (network error)"}.`);
+      return;
+    }
     if (selectedSuggestionSet === name) {
       setSelectedSuggestionSet("");
       setEditingSet(null);
@@ -2071,7 +2079,7 @@ export default function DataRuns() {
       const errors = (run.results?.["errors"] as string[] | undefined) ?? [];
       if (run.status === "failed" || errors.length > 0) {
         setError(
-          `Run fehlgeschlagen (${errors.length} Stage-Fehler) — Details im Run-Log unten: ` +
+          `Run failed (${errors.length} stage errors) — details in the run log below: ` +
             errors.slice(0, 3).join(" | "),
         );
       } else {
@@ -2384,11 +2392,16 @@ export default function DataRuns() {
     const item = runItems.find((i) => i.id === itemId);
     if (!item || !detail?.dataset_id) return;
     setRunItems((prev) => prev.map((i) => (i.id === itemId ? { ...i, status } : i)));
-    await fetch(`/api/datasets/${detail.dataset_id}/items`, {
+    const res = await fetch(`/api/datasets/${detail.dataset_id}/items`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...item, status }),
-    }).catch(() => {});
+    }).catch(() => null);
+    if (!res || !res.ok) {
+      // Roll back the optimistic update and surface the failure.
+      setRunItems((prev) => prev.map((i) => (i.id === itemId ? item : i)));
+      setError(`Updating the item status failed${res ? ` (HTTP ${res.status})` : " (network error)"} — the change was rolled back.`);
+    }
   };
 
   /** Apply a loaded config file to the section inputs (two-way sync). */  const applyStepValues = (values: Record<string, unknown>) => {
@@ -4086,11 +4099,16 @@ export default function DataRuns() {
         const item = runItems.find((i) => i.id === id);
         if (!item || !detail?.dataset_id) return;
         setRunItems((prev) => prev.map((i) => (i.id === id ? { ...i, label } : i)));
-        await fetch(`/api/datasets/${detail.dataset_id}/items`, {
+        const res = await fetch(`/api/datasets/${detail.dataset_id}/items`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ ...item, label }),
-        }).catch(() => {});
+        }).catch(() => null);
+        if (!res || !res.ok) {
+          // Roll back the optimistic update and surface the failure.
+          setRunItems((prev) => prev.map((i) => (i.id === id ? item : i)));
+          setError(`Updating the item label failed${res ? ` (HTTP ${res.status})` : " (network error)"} — the change was rolled back.`);
+        }
       }}
     />
             <StepConfigControls step="curation" payload={stepPayload("curation")} onApply={applyStepValues} />

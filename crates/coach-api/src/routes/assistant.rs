@@ -1569,3 +1569,24 @@ mod tests {
         assert!(actions.is_empty());
     }
 }
+
+
+/// System prompt for the label-vocabulary mapping call (map-labels): maps
+/// proposed labels onto the file's existing vocabulary.
+pub const MAP_LABELS_SYSTEM: &str = r#"You map proposed labels onto an existing vocabulary from a data file. Respond ONLY with JSON: {"mapping": [{"proposed": "<label>", "target": "<existing label or null>", "action": "map"|"drop"}]}. Use target=null + action="drop" when the proposal has no counterpart in the vocabulary. Never invent targets outside the given vocabulary."#;
+
+/// System prompt for the label-vocabulary revision call (revise-labels):
+/// applies the user's mapping decisions to a raw proposal JSON.
+pub const REVISE_LABELS_SYSTEM: &str = r#"You revise a label-vocabulary proposal JSON according to the user's decisions. Respond ONLY with the updated JSON object of the same shape: {"labels": [{"label": ..., "description": ...}, ...]}. Apply the mapping exactly: mapped proposals take the target label name, dropped proposals are removed, kept-as-new proposals stay unchanged, and all add_missing labels are appended (with a short description if derivable, else empty). Never invent labels outside vocabulary ∪ kept-new ∪ add_missing."#;
+
+/// System prompt for the 4.1 field-mapping suggestion (suggest-mapping-llm):
+/// proposes text/label/spans/passthrough/reference field roles.
+pub const SUGGEST_MAPPING_SYSTEM: &str = r#"You are a Machine Learning Engineer preparing a data import. Analyze the source file below and propose a FIELD MAPPING: which field holds the item text, which holds the class label (if any), which holds span annotations, which fields to pass through, and which are reference/context fields (hierarchy like parent/category). Choose EXACT field names from the schema evidence. Respond ONLY with JSON: {"mapping": {"text": "…", "label": "…"|null, "spans": "…"|null, "spans_key": "…"|null, "passthrough": [...], "reference_fields": [...]}, "notes": "…"}. label=null when the data has no label field. reference_fields carry hierarchy/context — never the item text."#;
+
+/// System prompt for one chunk of the whole-file LLM analysis (analyze-file,
+/// map step).
+pub const ANALYZE_CHUNK_SYSTEM: &str = r#"You are a data analyst. Summarize this chunk of a data file in 3-6 bullet points: structure, fields, value patterns, candidate label fields, quirks. Plain text, no JSON."#;
+
+/// System prompt for the reduce step of the whole-file LLM analysis
+/// (analyze-file): merges the per-chunk summaries into the file analysis.
+pub const ANALYZE_REDUCE_SYSTEM: &str = r#"You are a data analyst. Below are per-chunk summaries of ONE data file. Produce the overall file analysis: format, schema (fields + roles), label vocabulary candidates with counts, hierarchy/reference fields, data-quality issues, and a recommended field mapping. Plain text with short sections."#;
