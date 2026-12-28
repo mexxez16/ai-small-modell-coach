@@ -343,6 +343,7 @@ fn build_router(state: AppState) -> Router {
         )
         .route("/api/imports/{source_id}/suggest", get(routes::import_mapping::suggest_mapping))
         .route("/api/imports/{source_id}/suggest-labels", post(routes::import_mapping::suggest_labels))
+        .route("/api/imports/{source_id}/suggest-labels/preview", post(routes::import_mapping::suggest_labels_preview))
         .route("/api/imports/{source_id}/suggest-mapping-llm", post(routes::import_mapping::suggest_mapping_llm))
         .route("/api/imports/{source_id}/file-stats", get(routes::import_mapping::file_stats))
         .route("/api/imports/{source_id}/analyze-file", post(routes::import_mapping::analyze_file))

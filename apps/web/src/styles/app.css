@@ -1565,3 +1565,32 @@ h4.panel-title { margin: 10px 0 4px; }
 .pipeline-overview-row { display: flex; align-items: center; gap: 6px; font-size: 12px; padding: 1px 0; }
 .pipeline-overview-row.is-sub { padding-left: 18px; }
 .pipeline-overview-row .po-title { flex: 1 1 auto; }
+
+
+/* --- Readability pass: larger headings, white headings in dark mode --- */
+/* Card titles larger */
+.card-title { font-size: var(--text-lg); font-weight: 700; }
+
+/* Panel titles one step larger */
+.panel-title { font-size: var(--text-md); }
+h4.panel-title { margin: 12px 0 6px; }
+
+/* Sub-stage headings (4.1/4.2) larger still */
+.panel-heading { font-size: var(--text-xl); }
+
+/* Sub-number prefixes scale with their title */
+.panel-subnr { font-size: 1em; }
+
+/* Dashboard cell titles larger and brighter */
+.dash-cell-title { font-size: var(--text-sm); color: var(--color-text-muted); }
+
+/* Dark mode: all headings incl. sub-headings and numbers pure white */
+[data-theme="dark"] .card-title,
+[data-theme="dark"] .panel-title,
+[data-theme="dark"] .panel-heading,
+[data-theme="dark"] .dash-cell-title,
+[data-theme="dark"] .panel-subnr { color: #ffffff; }
+
+/* Dark mode: small labels use the brightened muted token */
+[data-theme="dark"] .stat-label,
+[data-theme="dark"] .hint { color: var(--color-text-muted); }

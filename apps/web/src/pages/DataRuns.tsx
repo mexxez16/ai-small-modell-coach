@@ -191,15 +191,6 @@ function ReviewCurationBlock({
 
 const STATUS_OPTIONS = ["draft", "running", "completed", "failed"];
 
-/** Pipeline stages as the numbered section cards name them. */
-const STAGE_LABELS: Record<string, string> = {
-  structured_import: "1 · Data Input Selection",
-  ssot_import: "1 · Data Input Selection",
-  chunk: "2 · Pre-Processing",
-  ai_annotate: "4 · Data Processing",
-  export: "3 · Data Output Settings → 6 · Data Output",
-};
-
 /*** Config management for one pipeline step: the step's config file is
  * shown and hand-editable ("Config anzeigen"); picking applies its values to
  * the section inputs; saving writes the current UI state into the file. ***/
@@ -516,6 +507,7 @@ type RunConfig = {
   fileAnalysis: string;
   useFileAnalysis: boolean;
   examplesPerLabel: number;
+  useFieldMappingInLabels: boolean;
 };
 
 const DEFAULT_CONFIG: RunConfig = {
@@ -543,6 +535,7 @@ const DEFAULT_CONFIG: RunConfig = {
   fileAnalysis: "",
   useFileAnalysis: false,
   examplesPerLabel: 8,
+  useFieldMappingInLabels: true,
   labelPrompt: "",
   strictLabels: true,
   aiLimit: 0,
@@ -571,63 +564,6 @@ type VocabCheckResult = {
 
 type StageHealth = { level: "ok" | "warn" | "error" | "neutral"; reason: string };
 
-/** Config health of one pipeline stage, shown as the colored stage dot:
- *  error = settings wrong, execution breaks at this stage;
- *  warn  = runs, but may break or produce faulty results;
- *  ok    = settings correct, correct results expected. */
-function stageHealth(stage: DataRunStage): StageHealth {
-  const c = stage.config ?? {};
-  const str = (k: string) => (typeof c[k] === "string" ? (c[k] as string) : "");
-  const num = (k: string, dflt: number) => {
-    const raw = c[k];
-    if (raw === undefined || raw === null || raw === "") return dflt;
-    const v = Number(raw);
-    return Number.isFinite(v) ? v : dflt;
-  };
-  switch (stage.kind) {
-    case "structured_import":
-    case "ssot_import":
-      if (!str("source_id"))
-        return { level: "error", reason: "No source selected — stage fails (needs source_id)." };
-      return { level: "ok", reason: "Source selected for import." };
-    case "chunk": {
-      if (!str("source_id"))
-        return { level: "error", reason: "No source selected — stage fails (needs source_id)." };
-      const maxChars = num("max_chars", 600);
-      const overlap = num("overlap", 0);
-      const minLen = num("min_len", 0);
-      const maxLen = num("max_len", 0);
-      if (overlap > 0 && overlap >= maxChars)
-        return { level: "warn", reason: `overlap (${overlap}) >= max_chars (${maxChars}) — chunks fully overlap; dedup drops most of them.` };
-      if (minLen > 0 && maxLen > 0 && minLen > maxLen)
-        return { level: "warn", reason: `min_len (${minLen}) > max_len (${maxLen}) — every item fails the length gate; dataset stays empty.` };
-      return { level: "ok", reason: "Pre-processing config valid." };
-    }
-    case "ai_annotate": {
-      if (!str("provider_id"))
-        return { level: "error", reason: "No LLM provider selected — stage fails (needs provider_id)." };
-      const labels = Array.isArray(c.labels)
-        ? (c.labels as unknown[]).filter((l) => typeof l === "string" && (l as string).trim())
-        : [];
-      const strict = c.strict_labels === undefined ? true : Boolean(c.strict_labels);
-      if (labels.length === 0 && strict)
-        return { level: "warn", reason: "No labels but strict vocabulary ON — every unknown LLM label discards its item." };
-      const kinds = Array.isArray(c.kinds) ? c.kinds : [];
-      if (kinds.length === 0)
-        return { level: "warn", reason: "No example types selected — nothing to annotate." };
-      return { level: "ok", reason: "Provider, labels and example types set." };
-    }
-    case "export": {
-      const schema = c.target_schema as Record<string, unknown> | undefined;
-      const heads = Array.isArray(c.heads) ? c.heads : [];
-      if (!schema?.component && heads.length === 0)
-        return { level: "warn", reason: "No target schema and no export heads — export would be empty." };
-      return { level: "ok", reason: "Export config valid." };
-    }
-    default:
-      return { level: "neutral", reason: "Unknown stage kind." };
-  }
-}
 
 type MappingState = { text: string; label: string; spans: string; passthrough: string; referenceFields: string };
 
@@ -1337,6 +1273,14 @@ export default function DataRuns() {
     }
   };
   const loadFieldMap = (name: string) => {
+    if (name === "__source_default__") {
+      // The per-source default mapping (data/mappings/<source-id>.json) — the
+      // same mapping that auto-loads when a source is selected.
+      loadMapping(cfg.sourceId);
+      setSelectedFieldMap(name);
+      setMappingNote("Source default mapping loaded (data/mappings/<source-id>.json).");
+      return;
+    }
     const entry = fieldMaps.find((m) => m.name === name);
     if (!entry) return;
     setMapping(shapeToMapping(entry.data));
@@ -1381,6 +1325,56 @@ export default function DataRuns() {
     loadRunArtifacts();
   };
 
+  // Live prompt preview (4.2): renders the exact suggest-labels prompt via the
+  // preview endpoint WITHOUT calling the model; edits become overrides.
+  const [promptPreview, setPromptPreview] = useState<{ system: string; user: string } | null>(null);
+  const [promptOverride, setPromptOverride] = useState<{ system: string; user: string } | null>(null);
+  const [previewOpen, setPreviewOpen] = useState(false);
+
+  // One body builder for the real call AND the live preview — they can never
+  // drift apart. useFieldMappingInLabels (4.2 checkbox) gates the 4.1 roles.
+  const suggestBody = () => ({
+    user_prompt: cfg.labelPrompt,
+    provider_id: cfg.providerId,
+    self_consistency: selfConsistency,
+    use_mapping: cfg.useFieldMappingInLabels,
+    file_analysis: cfg.useFileAnalysis && cfg.fileAnalysis ? cfg.fileAnalysis : undefined,
+    context: {
+      run_id: runId ?? "",
+      target_component: cfg.targetComponent,
+      label_field: cfg.useFieldMappingInLabels ? mapping.label || "" : "",
+      text_field: cfg.useFieldMappingInLabels ? mapping.text || "" : "",
+      reference_fields: cfg.useFieldMappingInLabels
+        ? mapping.referenceFields.split(",").map((s) => s.trim()).filter(Boolean)
+        : [],
+      // Effektiver Modus: single_label, wenn das Ziel nicht textcat ist —
+      // nur so versteht das LLM denselben Zustand wie der Annotator.
+      target_mode: isMultiLabel(cfg) ? "multi_label" : "single_label",
+      example_types: cfg.exampleTypes,
+    },
+  });
+
+  useEffect(() => {
+    if (!previewOpen || !cfg.sourceId || labelMode !== "llm") return;
+    const t = window.setTimeout(() => {
+      fetch(`/api/imports/${cfg.sourceId}/suggest-labels/preview`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(suggestBody()),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d: { system?: string; user?: string } | null) => {
+          if (d && typeof d.system === "string") {
+            setPromptPreview({ system: d.system, user: typeof d.user === "string" ? d.user : "" });
+          }
+        })
+        .catch(() => {});
+    }, 600);
+    return () => window.clearTimeout(t);
+    // suggestBody closes over the listed config values; re-render on each change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [previewOpen, cfg.sourceId, cfg.providerId, cfg.labelPrompt, cfg.targetComponent, cfg.targetMode, cfg.exampleTypes, cfg.useFieldMappingInLabels, cfg.useFileAnalysis, cfg.fileAnalysis, mapping.text, mapping.label, mapping.referenceFields, labelMode, runId]);
+
   const fetchLabelProposals = async () => {
     if (!cfg.sourceId || !cfg.providerId) return;
     setLabelBusy(true);
@@ -1390,21 +1384,10 @@ export default function DataRuns() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          user_prompt: cfg.labelPrompt,
-          provider_id: cfg.providerId,
-          self_consistency: selfConsistency,
-          file_analysis: cfg.useFileAnalysis && cfg.fileAnalysis ? cfg.fileAnalysis : undefined,
-          context: {
-            run_id: runId ?? "",
-            target_component: cfg.targetComponent,
-            label_field: mapping.label || "",
-            text_field: mapping.text || "",
-            reference_fields: mapping.referenceFields.split(",").map((s) => s.trim()).filter(Boolean),
-            // Effektiver Modus: single_label, wenn das Ziel nicht textcat ist —
-            // nur so versteht das LLM denselben Zustand wie der Annotator.
-            target_mode: isMultiLabel(cfg) ? "multi_label" : "single_label",
-            example_types: cfg.exampleTypes,
-          },
+          ...suggestBody(),
+          ...(promptOverride
+            ? { system_override: promptOverride.system, user_override: promptOverride.user }
+            : {}),
         }),
       });
       if (!res.ok) {
@@ -1899,6 +1882,7 @@ export default function DataRuns() {
         if (fileDefaults.review_required !== undefined) merged.reviewRequired = Boolean(fileDefaults.review_required);
         if (fileDefaults.review_per_type !== undefined) merged.reviewPerType = Boolean(fileDefaults.review_per_type);
         if (fileDefaults.use_file_analysis !== undefined) merged.useFileAnalysis = Boolean(fileDefaults.use_file_analysis);
+        if (fileDefaults.use_field_mapping_in_labels !== undefined) merged.useFieldMappingInLabels = Boolean(fileDefaults.use_field_mapping_in_labels);
         if (fileDefaults.examples_per_label !== undefined) merged.examplesPerLabel = Number(fileDefaults.examples_per_label);
         if (!detail || !Array.isArray(detail.stages)) {
           setCfg(merged);
@@ -1967,6 +1951,7 @@ export default function DataRuns() {
       reviewPerType: "curation",
       useFileAnalysis: "processing",
       examplesPerLabel: "output_settings",
+      useFieldMappingInLabels: "processing",
       targetComponent: "output_settings",
       targetMode: "output_settings",
       targetArchitecture: "output_settings",
@@ -1991,6 +1976,7 @@ export default function DataRuns() {
     if (key === "reviewRequired") snake.review_required = value;
     if (key === "reviewPerType") snake.review_per_type = value;
     if (key === "useFileAnalysis") snake.use_file_analysis = value;
+    if (key === "useFieldMappingInLabels") snake.use_field_mapping_in_labels = value;
     if (key === "examplesPerLabel") snake.examples_per_label = value;
     if (key === "targetComponent" || key === "targetMode" || key === "targetArchitecture") {
       snake.target_schema = {
@@ -2225,6 +2211,53 @@ export default function DataRuns() {
     return { level: "ok", reason: `${labels.length > 0 ? labels.length : labelProposals.length} labels configured.` };
   };
 
+  // Unified stage list for the dashboard: every UI stage exactly once, with
+  // config-health dot, Mandatory/Optional badge (main rows), sub-rows, and an
+  // "executed" marker mapped from the backend stage results.
+  const executedKinds = new Set(
+    Object.keys((detail?.results as Record<string, unknown> | undefined) ?? {}).map((k) =>
+      k.replace(/^stage_\d+_/, ""),
+    ),
+  );
+  const okH = (reason: string): StageHealth => ({ level: "ok", reason });
+  const warnH = (reason: string): StageHealth => ({ level: "warn", reason });
+  const neutralH = (reason: string): StageHealth => ({ level: "neutral", reason });
+  const stageRows: Array<{
+    nr: string;
+    title: string;
+    sub?: boolean;
+    mandatory?: boolean;
+    health: StageHealth;
+    executed?: boolean;
+  }> = [
+    { nr: "1", title: "Data Input Selection", mandatory: true, health: cardHealth("1").health, executed: executedKinds.has("structured_import") || executedKinds.has("ssot_import") },
+    { nr: "2", title: "Pre-Processing", mandatory: false, health: cardHealth("2").health },
+    { nr: "2.1", title: "File length analysis", sub: true, health: cfg.sourceId ? okH("Deterministic stats available.") : neutralH("Needs a source.") },
+    { nr: "2.2", title: "LLM file analysis", sub: true, health: cfg.fileAnalysis.trim() ? okH("Analysis present.") : neutralH("Optional — not run yet.") },
+    { nr: "2.3", title: "Pre-processing options", sub: true, health: okH("Optional transforms configured.") },
+    {
+      nr: "2.4", title: "Chunking", sub: true, executed: executedKinds.has("chunk"),
+      health: !cfg.useChunk
+        ? neutralH("Chunking disabled.")
+        : cfg.chunkOverlap > 0 && cfg.chunkOverlap >= cfg.chunkMaxChars
+          ? warnH(`overlap (${cfg.chunkOverlap}) >= max_chars (${cfg.chunkMaxChars}).`)
+          : okH("Chunking config valid."),
+    },
+    { nr: "3", title: "Data Output Settings", mandatory: true, health: cardHealth("3").health },
+    { nr: "3.1", title: "Target schema", sub: true, health: cfg.targetComponent ? okH("Target schema selected.") : warnH("No target schema — export heads follow example types.") },
+    { nr: "3.2", title: "Example types", sub: true, health: cfg.exampleTypes.length > 0 ? okH(`${cfg.exampleTypes.length} types selected.`) : warnH("No example types selected.") },
+    { nr: "4", title: "Data Processing", mandatory: true, health: cardHealth("4").health },
+    { nr: "4.1", title: "Field Mapping", sub: true, mandatory: true, health: subHealth("4.1") },
+    { nr: "4.2", title: "Label Strategy", sub: true, mandatory: true, health: subHealth("4.2"), executed: executedKinds.has("ai_annotate") },
+    { nr: "4.3", title: "Edit prompt template", sub: true, health: cfg.instruction.trim() || cfg.labelPrompt.trim() ? okH("Prompt template present.") : neutralH("Optional — default template used.") },
+    { nr: "5", title: "Examples Curation (Human Check)", mandatory: false, health: cardHealth("5").health },
+    { nr: "5.1", title: "Generate/extract examples", sub: true, health: cfg.generatedExamples.trim() ? okH("Curated examples saved.") : neutralH("Optional — none saved yet.") },
+    { nr: "6", title: "Data Output", mandatory: true, health: cardHealth("6").health },
+    { nr: "6.1", title: "Create split", sub: true, health: detail?.dataset_id ? okH("Dataset present.") : neutralH("Needs an executed import.") },
+    { nr: "6.2", title: "SpaCy training files", sub: true, health: neutralH("Generated on request.") },
+    { nr: "6.3", title: "Export artifacts", sub: true, executed: executedKinds.has("export"), health: executedKinds.has("export") ? okH("Export executed.") : neutralH("Not exported yet.") },
+  ];
+
   const healthDot = (h: StageHealth) => (
     <span
       className={`dash-stage-dot${h.level === "ok" ? " is-ok" : h.level === "warn" ? " is-warn" : h.level === "error" ? " is-error" : ""}`}
@@ -2288,6 +2321,7 @@ export default function DataRuns() {
           labels: cfg.aiLabels.split(",").map((s) => s.trim()).filter(Boolean),
           label_analysis_prompt: cfg.labelPrompt,
           use_file_analysis: cfg.useFileAnalysis,
+          use_field_mapping_in_labels: cfg.useFieldMappingInLabels,
           strict_labels: cfg.strictLabels,
           limit: cfg.aiLimit,
           model: cfg.modelOverride,
@@ -2349,6 +2383,7 @@ export default function DataRuns() {
     if (values.review_required !== undefined) next.reviewRequired = Boolean(values.review_required);
     if (values.review_per_type !== undefined) next.reviewPerType = Boolean(values.review_per_type);
     if (values.use_file_analysis !== undefined) next.useFileAnalysis = Boolean(values.use_file_analysis);
+    if (values.use_field_mapping_in_labels !== undefined) next.useFieldMappingInLabels = Boolean(values.use_field_mapping_in_labels);
     if (values.examples_per_label !== undefined) next.examplesPerLabel = Number(values.examples_per_label);
     if (values.target_schema !== undefined) {
       const t = values.target_schema as
@@ -2563,54 +2598,24 @@ export default function DataRuns() {
               <div className="dash-grid">
                 <div className="dash-cell">
                   <div className="dash-cell-title">Stages</div>
-                  {([
-                    { nr: "1", title: "Data Input Selection", sub: false },
-                    { nr: "2", title: "Pre-Processing", sub: false },
-                    { nr: "3", title: "Data Output Settings", sub: false },
-                    { nr: "4.1", title: "Field Mapping", sub: true },
-                    { nr: "4.2", title: "Label Strategy", sub: true },
-                    { nr: "5", title: "Examples Curation (Human Check)", sub: false },
-                    { nr: "6", title: "Data Output", sub: false },
-                  ] as const).map((row) => {
-                    const meta = row.sub ? { mandatory: true, health: subHealth(row.nr) } : cardHealth(row.nr);
-                    return (
-                      <div key={row.nr} className={`pipeline-overview-row${row.sub ? " is-sub" : ""}`}>
-                        {healthDot(meta.health)}
-                        <span className="po-title">
-                          <b>{row.nr}</b> {row.title}
+                  {stageRows.map((row) => (
+                    <div key={row.nr} className={`pipeline-overview-row${row.sub ? " is-sub" : ""}`}>
+                      {healthDot(row.health)}
+                      <span className="po-title">
+                        <b>{row.nr}</b> {row.title}
+                      </span>
+                      {row.executed && (
+                        <span className="badge badge-neutral" title="Backend stage executed successfully">
+                          executed
                         </span>
-                        <span className={meta.mandatory ? "badge-req" : "badge-opt"}>
-                          {meta.mandatory ? "Mandatory" : "Optional"}
+                      )}
+                      {row.mandatory !== undefined && (
+                        <span className={row.mandatory ? "badge-req" : "badge-opt"}>
+                          {row.mandatory ? "Mandatory" : "Optional"}
                         </span>
-                      </div>
-                    );
-                  })}
-                  <div
-                    className="dash-stage-row"
-                    style={{ color: "var(--color-text-faint)", fontSize: 10.5, marginTop: 8, marginBottom: 2, textTransform: "uppercase", letterSpacing: "0.06em" }}
-                  >
-                    Executed stages
-                  </div>
-                  {(detail.stages ?? []).map((s, i) => {
-                    const done = Boolean(
-                      (detail.results as Record<string, unknown> | undefined)?.[`stage_${i}_${s.kind}`],
-                    );
-                    const h = stageHealth(s);
-                    const dotCls =
-                      h.level === "error" ? "is-error"
-                      : h.level === "warn" ? "is-warn"
-                      : h.level === "ok" ? "is-ok"
-                      : "";
-                    return (
-                      <div key={`${s.kind}-${i}`} className="dash-stage-row">
-                        <span
-                          className={`dash-stage-dot ${dotCls}`}
-                          title={`${h.reason}${done ? " · executed successfully" : ""}`}
-                        />
-                        {STAGE_LABELS[s.kind] ?? s.kind}
-                      </div>
-                    );
-                  })}
+                      )}
+                    </div>
+                  ))}
                   <div className="dash-stage-row" style={{ color: "var(--color-text-faint)", fontSize: 11, marginTop: 4 }}>
                     <span className="dash-stage-dot is-ok" /> correct
                     <span className="dash-stage-dot is-warn" style={{ marginLeft: 10 }} /> suboptimal
@@ -3161,6 +3166,11 @@ export default function DataRuns() {
                   field maps belong to this run; the current mapping is snapshotted into
                   the run config on save.
                 </p>
+                <p className="stat-label" style={{ marginTop: 2 }}>
+                  Storage: run maps in <code>data/runs/&lt;run-id&gt;/field_maps/</code> ·
+                  source default in <code>data/mappings/&lt;source-id&gt;.json</code> (auto-loaded
+                  when a source is selected; also selectable in the dropdown above).
+                </p>
                 <div className="field-row" style={{ marginTop: 6, flexWrap: "wrap", gap: 8, alignItems: "center" }}>
                   <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
                     <span className="stat-label" style={{ margin: 0 }}>Saved maps</span>
@@ -3172,6 +3182,7 @@ export default function DataRuns() {
                       style={{ width: 180 }}
                     >
                       <option value="">— none —</option>
+                      <option value="__source_default__">Source default (auto-loaded)</option>
                       {fieldMaps.map((m) => (
                         <option key={m.name} value={m.name}>{m.name}</option>
                       ))}
@@ -3385,12 +3396,91 @@ export default function DataRuns() {
                       </label>
                     </div>
                   )}
+                  {labelMode === "llm" && (
+                    <details
+                      style={{ marginTop: 8 }}
+                      onToggle={(e) => setPreviewOpen(e.currentTarget.open)}
+                    >
+                      <summary style={{ cursor: "pointer", fontSize: 12 }}>
+                        <b>Prompt preview</b> — live rendered, editable before the call
+                      </summary>
+                      <p className="stat-label" style={{ marginTop: 2 }}>
+                        Rendered from the current settings (source, mapping checkbox, user
+                        prompt) via the preview endpoint — no model call. Edits are sent as
+                        overrides with &quot;Get label suggestions&quot;.
+                      </p>
+                      {!cfg.sourceId && (
+                        <p className="stat-label" style={{ color: "var(--color-warning)" }}>
+                          Select a source in card 1 to render the preview.
+                        </p>
+                      )}
+                      <p className="panel-title" style={{ marginTop: 6 }}>System prompt</p>
+                      <CodeEditor
+                        value={promptOverride?.system ?? promptPreview?.system ?? ""}
+                        onChange={(v) =>
+                          setPromptOverride((prev) => ({
+                            system: v,
+                            user: prev?.user ?? promptPreview?.user ?? "",
+                          }))
+                        }
+                        rows={10}
+                        minHeight={160}
+                        readOnly={!cfg.sourceId}
+                      />
+                      <p className="panel-title" style={{ marginTop: 6 }}>User prompt</p>
+                      <CodeEditor
+                        value={promptOverride?.user ?? promptPreview?.user ?? ""}
+                        onChange={(v) =>
+                          setPromptOverride((prev) => ({
+                            system: prev?.system ?? promptPreview?.system ?? "",
+                            user: v,
+                          }))
+                        }
+                        rows={10}
+                        minHeight={160}
+                        readOnly={!cfg.sourceId}
+                      />
+                      <div className="field-row" style={{ gap: 8, marginTop: 6, alignItems: "center" }}>
+                        <button
+                          className="button button-ghost"
+                          onClick={() => {
+                            setPromptOverride(null);
+                            setPromptPreview(null);
+                          }}
+                        >
+                          Reset to generated
+                        </button>
+                        {promptOverride && (
+                          <span className="stat-label" style={{ color: "var(--color-warning)" }}>
+                            Edited — these overrides will be used for the next call.
+                          </span>
+                        )}
+                      </div>
+                    </details>
+                  )}
                   {labelMode === "deterministisch" && (
                     <span className="stat-label">
                       Empty label field in the run: the annotator derives labels from the
                       imported dataset (current fallback logic).
                     </span>
                   )}
+                </div>
+                <div className="field-row" style={{ gap: 8, marginTop: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  <label
+                    style={{ display: "flex", alignItems: "center", gap: 5 }}
+                    title="When on, the field roles from 4.1 (text/label/reference fields) are rendered into the label prompt; when off, the prompt works from the raw schema only"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={cfg.useFieldMappingInLabels}
+                      onChange={(e) => updateAndPersist("useFieldMappingInLabels", e.target.checked)}
+                    />
+                    Use field mapping from 4.1 in the label prompt
+                  </label>
+                  <span className="stat-label">
+                    Current roles: text &quot;{mapping.text || "—"}&quot;, label &quot;{mapping.label || "—"}&quot;
+                    {cfg.useFieldMappingInLabels ? " (rendered into the prompt)" : " (NOT rendered — checkbox off)"}
+                  </span>
                 </div>
                 <div className="field-row" style={{ gap: 8, marginTop: 6 }}>
                   <label style={{ display: "flex", alignItems: "center", gap: 5 }}>

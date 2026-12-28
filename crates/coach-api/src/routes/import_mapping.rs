@@ -337,6 +337,21 @@ pub struct SuggestLabelsRequest {
     /// Optional LLM file analysis (pre-processing) appended to the user prompt.
     #[serde(default)]
     pub file_analysis: Option<String>,
+    /// When false, the stored field mapping is NOT used: the schema block
+    /// falls back to the heuristic guess and no mapped fields render (4.2
+    /// checkbox "use field mapping from 4.1").
+    #[serde(default = "default_true")]
+    pub use_mapping: bool,
+    /// Optional edited prompt overrides from the live preview (4.2) — they
+    /// win over the generated prompts when non-empty.
+    #[serde(default)]
+    pub system_override: Option<String>,
+    #[serde(default)]
+    pub user_override: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 
@@ -1279,28 +1294,33 @@ fn build_schema_block(
     (schema, label_field, guessed)
 }
 
-/// `POST /api/imports/{source_id}/suggest-labels` — LLM proposals for the
-/// label vocabulary, aware of the pipeline context (target schema, example
-/// types, mapping) and an optional free user prompt.
-///
-/// The LLM sees the whole file when it fits the budget; otherwise the rows
-/// are split into batches (chunking) and label sets are merged (map-reduce),
-/// plus a complete deterministic value histogram of the label field.
-pub async fn suggest_labels(
-    AxumState(state): AxumState<AppState>,
-    AxumPath(source_id): AxumPath<String>,
-    Json(body): Json<SuggestLabelsRequest>,
-) -> Result<Json<Value>, ApiError> {
-    use crate::routes::api::{extract_json, truncate_text};
+/// Everything the suggest-labels call puts into the prompt — extracted so the
+/// live preview (4.2) renders the exact same prompt without calling the model.
+struct SuggestPrompt {
+    system: String,
+    user: String,
+    all_rows: Vec<Value>,
+    include_budget: usize,
+    sampled_rows: usize,
+    total_rows: usize,
+    label_field: Option<String>,
+    label_guessed: bool,
+}
 
-    let doc = state.storage.get_source_doc(&source_id)?;
-    let mapping = load_mapping(&state, &source_id);
-    let provider = state
-        .provider_store
-        .get(&body.provider_id)
-        .ok_or_else(|| {
-            coach_core::CoreError::InvalidQuery(format!("unknown provider {}", body.provider_id))
-        })?;
+fn build_suggest_prompt(
+    state: &AppState,
+    source_id: &str,
+    body: &SuggestLabelsRequest,
+    num_ctx: u32,
+) -> Result<SuggestPrompt, ApiError> {
+    let doc = state.storage.get_source_doc(source_id)?;
+    // use_mapping=false (4.2 checkbox): ignore the stored field mapping — the
+    // schema block falls back to the heuristic guess, no mapped fields render.
+    let mapping = if body.use_mapping {
+        load_mapping(state, source_id)
+    } else {
+        None
+    };
     let cfg = crate::pipeline_config::PipelineConfig::load(&state.data_dir);
     let root: Value = serde_json::from_str(&doc.content).unwrap_or(Value::Null);
     let all_rows = collect_rows(&root);
@@ -1309,7 +1329,7 @@ pub async fn suggest_labels(
     // the LLM should see as much of the file as the model can hold.
     let include_budget = cfg
         .sample_char_budget()
-        .max((provider.num_ctx as f64 * crate::pipeline_config::CHARS_PER_TOKEN * cfg.preprocessing.context_safety_factor * 0.5) as usize);
+        .max((num_ctx as f64 * crate::pipeline_config::CHARS_PER_TOKEN * cfg.preprocessing.context_safety_factor * 0.5) as usize);
     // Stratified sample across the whole file (so sorted files don't hide
     // whole label regions); ALL rows when they fit the budget.
     let (rows, included_items) = sample_rows_for_prompt(&all_rows, include_budget);
@@ -1321,7 +1341,7 @@ pub async fn suggest_labels(
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
         .unwrap_or_default();
     let (schema, label_field, label_guessed) =
-        build_schema_block(&root, mapping.as_ref(), &context_refs, provider.num_ctx, &cfg);
+        build_schema_block(&root, mapping.as_ref(), &context_refs, num_ctx, &cfg);
 
     let source_path = state.data_dir.join("sources").join(&doc.name);
     let source_path_s = source_path.display().to_string();
@@ -1428,6 +1448,76 @@ pub async fn suggest_labels(
         None => user,
     };
 
+    Ok(SuggestPrompt {
+        system,
+        user,
+        all_rows,
+        include_budget,
+        sampled_rows: rows.len(),
+        total_rows: total_items,
+        label_field,
+        label_guessed,
+    })
+}
+
+/// `POST /api/imports/{source_id}/suggest-labels/preview` — render the exact
+/// prompt the suggest-labels call would use, WITHOUT calling the model.
+/// Powers the live, editable prompt preview in 4.2 Label Strategy.
+pub async fn suggest_labels_preview(
+    AxumState(state): AxumState<AppState>,
+    AxumPath(source_id): AxumPath<String>,
+    Json(body): Json<SuggestLabelsRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let num_ctx = state
+        .provider_store
+        .get(&body.provider_id)
+        .map(|p| p.num_ctx)
+        .unwrap_or(8192);
+    let prompt = build_suggest_prompt(&state, &source_id, &body, num_ctx)?;
+    Ok(Json(json!({ "system": prompt.system, "user": prompt.user })))
+}
+
+/// `POST /api/imports/{source_id}/suggest-labels` — LLM proposals for the
+/// label vocabulary, aware of the pipeline context (target schema, example
+/// types, mapping) and an optional free user prompt.
+///
+/// The LLM sees the whole file when it fits the budget; otherwise the rows
+/// are split into batches (chunking) and label sets are merged (map-reduce),
+/// plus a complete deterministic value histogram of the label field.
+pub async fn suggest_labels(
+    AxumState(state): AxumState<AppState>,
+    AxumPath(source_id): AxumPath<String>,
+    Json(body): Json<SuggestLabelsRequest>,
+) -> Result<Json<Value>, ApiError> {
+    use crate::routes::api::{extract_json, truncate_text};
+
+    let provider = state
+        .provider_store
+        .get(&body.provider_id)
+        .ok_or_else(|| {
+            coach_core::CoreError::InvalidQuery(format!("unknown provider {}", body.provider_id))
+        })?;
+    let prompt = build_suggest_prompt(&state, &source_id, &body, provider.num_ctx)?;
+    // Edited prompts from the live preview (4.2) win over the generated ones.
+    let system = body
+        .system_override
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&prompt.system)
+        .to_string();
+    let user = body
+        .user_override
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&prompt.user)
+        .to_string();
+    let all_rows = prompt.all_rows;
+    let include_budget = prompt.include_budget;
+    let sampled_rows = prompt.sampled_rows;
+    let total_rows = prompt.total_rows;
+    let label_field = prompt.label_field;
+    let label_guessed = prompt.label_guessed;
+
     let messages = vec![
         json!({ "role": "system", "content": system }),
         json!({ "role": "user", "content": user }),
@@ -1529,8 +1619,8 @@ pub async fn suggest_labels(
         "labels": merged,
         "calls": calls,
         "batch_calls": batch_calls,
-        "sampled_rows": rows.len(),
-        "total_rows": total_items,
+        "sampled_rows": sampled_rows,
+        "total_rows": total_rows,
         "provider": provider.name,
         "raw": content,
         "system": system,
