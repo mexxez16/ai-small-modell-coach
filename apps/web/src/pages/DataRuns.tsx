@@ -2222,21 +2222,22 @@ export default function DataRuns() {
   const okH = (reason: string): StageHealth => ({ level: "ok", reason });
   const warnH = (reason: string): StageHealth => ({ level: "warn", reason });
   const neutralH = (reason: string): StageHealth => ({ level: "neutral", reason });
+  const [hideOptional, setHideOptional] = useState(false);
   const stageRows: Array<{
     nr: string;
     title: string;
     sub?: boolean;
-    mandatory?: boolean;
+    mandatory: boolean;
     health: StageHealth;
     executed?: boolean;
   }> = [
     { nr: "1", title: "Data Input Selection", mandatory: true, health: cardHealth("1").health, executed: executedKinds.has("structured_import") || executedKinds.has("ssot_import") },
     { nr: "2", title: "Pre-Processing", mandatory: false, health: cardHealth("2").health },
-    { nr: "2.1", title: "File length analysis", sub: true, health: cfg.sourceId ? okH("Deterministic stats available.") : neutralH("Needs a source.") },
-    { nr: "2.2", title: "LLM file analysis", sub: true, health: cfg.fileAnalysis.trim() ? okH("Analysis present.") : neutralH("Optional — not run yet.") },
-    { nr: "2.3", title: "Pre-processing options", sub: true, health: okH("Optional transforms configured.") },
+    { nr: "2.1", title: "File length analysis", sub: true, mandatory: false, health: cfg.sourceId ? okH("Deterministic stats available.") : neutralH("Needs a source.") },
+    { nr: "2.2", title: "LLM file analysis", sub: true, mandatory: false, health: cfg.fileAnalysis.trim() ? okH("Analysis present.") : neutralH("Optional — not run yet.") },
+    { nr: "2.3", title: "Pre-processing options", sub: true, mandatory: false, health: okH("Optional transforms configured.") },
     {
-      nr: "2.4", title: "Chunking", sub: true, executed: executedKinds.has("chunk"),
+      nr: "2.4", title: "Chunking", sub: true, mandatory: false, executed: executedKinds.has("chunk"),
       health: !cfg.useChunk
         ? neutralH("Chunking disabled.")
         : cfg.chunkOverlap > 0 && cfg.chunkOverlap >= cfg.chunkMaxChars
@@ -2244,19 +2245,40 @@ export default function DataRuns() {
           : okH("Chunking config valid."),
     },
     { nr: "3", title: "Data Output Settings", mandatory: true, health: cardHealth("3").health },
-    { nr: "3.1", title: "Target schema", sub: true, health: cfg.targetComponent ? okH("Target schema selected.") : warnH("No target schema — export heads follow example types.") },
-    { nr: "3.2", title: "Example types", sub: true, health: cfg.exampleTypes.length > 0 ? okH(`${cfg.exampleTypes.length} types selected.`) : warnH("No example types selected.") },
+    { nr: "3.1", title: "Target schema", sub: true, mandatory: false, health: cfg.targetComponent ? okH("Target schema selected.") : warnH("No target schema — export heads follow example types.") },
+    { nr: "3.2", title: "Example types", sub: true, mandatory: true, health: cfg.exampleTypes.length > 0 ? okH(`${cfg.exampleTypes.length} types selected.`) : warnH("No example types selected.") },
     { nr: "4", title: "Data Processing", mandatory: true, health: cardHealth("4").health },
     { nr: "4.1", title: "Field Mapping", sub: true, mandatory: true, health: subHealth("4.1") },
     { nr: "4.2", title: "Label Strategy", sub: true, mandatory: true, health: subHealth("4.2"), executed: executedKinds.has("ai_annotate") },
-    { nr: "4.3", title: "Edit prompt template", sub: true, health: cfg.instruction.trim() || cfg.labelPrompt.trim() ? okH("Prompt template present.") : neutralH("Optional — default template used.") },
+    { nr: "4.3", title: "Edit prompt template", sub: true, mandatory: false, health: cfg.instruction.trim() || cfg.labelPrompt.trim() ? okH("Prompt template present.") : neutralH("Optional — default template used.") },
     { nr: "5", title: "Examples Curation (Human Check)", mandatory: false, health: cardHealth("5").health },
-    { nr: "5.1", title: "Generate/extract examples", sub: true, health: cfg.generatedExamples.trim() ? okH("Curated examples saved.") : neutralH("Optional — none saved yet.") },
+    { nr: "5.1", title: "Generate/extract examples", sub: true, mandatory: false, health: cfg.generatedExamples.trim() ? okH("Curated examples saved.") : neutralH("Optional — none saved yet.") },
     { nr: "6", title: "Data Output", mandatory: true, health: cardHealth("6").health },
-    { nr: "6.1", title: "Create split", sub: true, health: detail?.dataset_id ? okH("Dataset present.") : neutralH("Needs an executed import.") },
-    { nr: "6.2", title: "SpaCy training files", sub: true, health: neutralH("Generated on request.") },
-    { nr: "6.3", title: "Export artifacts", sub: true, executed: executedKinds.has("export"), health: executedKinds.has("export") ? okH("Export executed.") : neutralH("Not exported yet.") },
+    { nr: "6.1", title: "Create split", sub: true, mandatory: true, health: detail?.dataset_id ? okH("Dataset present.") : neutralH("Needs an executed import.") },
+    { nr: "6.2", title: "SpaCy training files", sub: true, mandatory: true, health: neutralH("Generated on request.") },
+    { nr: "6.3", title: "Export artifacts", sub: true, mandatory: false, executed: executedKinds.has("export"), health: executedKinds.has("export") ? okH("Export executed.") : neutralH("Not exported yet.") },
   ];
+
+  /** Badges (Mandatory/Optional + health dot) for a panel heading, looked up
+   *  from the unified stage list so cards and dashboard never disagree. */
+  const panelBadges = (nr: string) => {
+    const row = stageRows.find((r) => r.nr === nr);
+    if (!row) return null;
+    return (
+      <span className="panel-badges">
+        <span className={row.mandatory ? "badge-req" : "badge-opt"}>
+          {row.mandatory ? "Mandatory" : "Optional"}
+        </span>
+        {healthDot(row.health)}
+      </span>
+    );
+  };
+
+  /** Click a stage row: scroll to the matching card or config panel. */
+  const scrollToStage = (nr: string, sub?: boolean) => {
+    const id = sub ? `panel-${nr.replace(".", "-")}` : `card-${nr}`;
+    document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
 
   const healthDot = (h: StageHealth) => (
     <span
@@ -2268,7 +2290,7 @@ export default function DataRuns() {
   const sectionCard = (nr: string, title: string, helpId: string, children: React.ReactNode) => {
     const meta = cardHealth(nr);
     return (
-    <div className="card">
+    <div className="card" id={`card-${nr}`}>
       <h3 className="card-title">
         <span style={{ color: "var(--color-accent)" }}>{nr}</span> {title}
         <HelpBubble helpId={helpId} />
@@ -2403,7 +2425,7 @@ export default function DataRuns() {
   };
 
   return (
-    <div className="page-stack">
+    <div className="page-stack runs-page">
       <div className="page-header">
         <h1>
           Training Data Runs <HelpBubble helpId="data-runs.pipeline" />
@@ -2557,7 +2579,7 @@ export default function DataRuns() {
       )}
 
       {detail && (
-        <div className="page-stack">
+        <div className="page-stack runs-page">
           <div className="field-row" style={{ justifyContent: "space-between" }}>
             <h2 className="card-title" style={{ margin: 0, marginBottom: 0 }}>
               {detail.name}{" "}
@@ -2598,24 +2620,38 @@ export default function DataRuns() {
               <div className="dash-grid">
                 <div className="dash-cell">
                   <div className="dash-cell-title">Stages</div>
-                  {stageRows.map((row) => (
-                    <div key={row.nr} className={`pipeline-overview-row${row.sub ? " is-sub" : ""}`}>
-                      {healthDot(row.health)}
-                      <span className="po-title">
-                        <b>{row.nr}</b> {row.title}
-                      </span>
-                      {row.executed && (
-                        <span className="badge badge-neutral" title="Backend stage executed successfully">
-                          executed
+                  <label style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4 }} title="Hide all rows marked Optional">
+                    <input type="checkbox" checked={hideOptional} onChange={(e) => setHideOptional(e.target.checked)} />
+                    <span className="stat-label" style={{ margin: 0 }}>Hide optional steps</span>
+                  </label>
+                  {stageRows
+                    .filter((row) => !hideOptional || row.mandatory)
+                    .map((row) => (
+                      <div
+                        key={row.nr}
+                        className={`pipeline-overview-row${row.sub ? " is-sub" : ""}`}
+                        role="button"
+                        tabIndex={0}
+                        title={`Scroll to ${row.nr} ${row.title}`}
+                        onClick={() => scrollToStage(row.nr, row.sub)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") scrollToStage(row.nr, row.sub);
+                        }}
+                      >
+                        {healthDot(row.health)}
+                        <span className="po-title">
+                          <b>{row.nr}</b> {row.title}
                         </span>
-                      )}
-                      {row.mandatory !== undefined && (
+                        {row.executed && (
+                          <span className="badge badge-neutral" title="Backend stage executed successfully">
+                            executed
+                          </span>
+                        )}
                         <span className={row.mandatory ? "badge-req" : "badge-opt"}>
                           {row.mandatory ? "Mandatory" : "Optional"}
                         </span>
-                      )}
-                    </div>
-                  ))}
+                      </div>
+                    ))}
                   <div className="dash-stage-row" style={{ color: "var(--color-text-faint)", fontSize: 11, marginTop: 4 }}>
                     <span className="dash-stage-dot is-ok" /> correct
                     <span className="dash-stage-dot is-warn" style={{ marginLeft: 10 }} /> suboptimal
@@ -2752,8 +2788,9 @@ export default function DataRuns() {
                   Without a source the pipeline cannot run.
                 </p>
               )}
-              <div className="config-panel" style={{ marginTop: 6 }}>
+              <div className="config-panel" id="panel-1-1" style={{ marginTop: 6 }}>
                 <b className="panel-title"><span className="panel-subnr">1.1</span>Source format (xlsx/csv → JSON)</b>
+                {panelBadges("1.1")}
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   Excel/text tables are converted once into a JSON source and set as
                   the source — the pipeline then works exclusively with JSON.
@@ -2783,8 +2820,9 @@ export default function DataRuns() {
           {sectionCard("2", "Pre-Processing", "pipeline.preprocessing", (
             <>
             <>
-              <div className="config-panel" style={{ marginTop: 6 }}>
+              <div className="config-panel" id="panel-2-1" style={{ marginTop: 6 }}>
                 <b className="panel-title"><span className="panel-subnr">2.1</span>File length analysis (deterministic)</b>
+                {panelBadges("2.1")}
                 {fileStats ? (
                   <p className="stat-label" style={{ marginTop: 2 }}>
                     {fileStats.file}: {fileStats.chars.toLocaleString()} chars ({fileStats.bytes.toLocaleString()} B) · {fileStats.rows} rows ·
@@ -2799,8 +2837,9 @@ export default function DataRuns() {
                   <p className="stat-label" style={{ marginTop: 2 }}>Select a source to see deterministic file stats.</p>
                 )}
               </div>
-              <div className="config-panel" style={{ marginTop: 6 }}>
+              <div className="config-panel" id="panel-2-2" style={{ marginTop: 6 }}>
                 <b className="panel-title"><span className="panel-subnr">2.2</span>LLM file analysis</b>
+                {panelBadges("2.2")}
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   Optional: the LLM reads the whole source file (chunked when it exceeds the
                   context window, then map-reduce) and summarizes schema, label candidates and
@@ -2834,8 +2873,9 @@ export default function DataRuns() {
                   </details>
                 )}
               </div>
-              <div className="config-panel" style={{ marginTop: 6 }}>
+              <div className="config-panel" id="panel-2-3" style={{ marginTop: 6 }}>
                 <b className="panel-title"><span className="panel-subnr">2.3</span>Pre-processing options</b>
+                {panelBadges("2.3")}
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   Deterministic transformations before chunking. Only runs when the run has a current source file (step 1).
                 </p>
@@ -2923,9 +2963,10 @@ export default function DataRuns() {
                   </label>
                 </div>
               </div>
-              <div className="config-panel" style={{ marginTop: 6 }}>
+              <div className="config-panel" id="panel-2-4" style={{ marginTop: 6 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <b className="panel-title"><span className="panel-subnr">2.4</span>Chunking</b>
+                  {panelBadges("2.4")}
                   <label style={{ display: "flex", alignItems: "center", gap: 5, fontWeight: 400 }}>
                     <input
                       type="checkbox"
@@ -2994,8 +3035,9 @@ export default function DataRuns() {
           {sectionCard("3", "Data Output Settings", "pipeline.output_settings", (
             <>
             <>
-              <div className="config-panel">
+              <div className="config-panel" id="panel-3-1">
                 <b className="panel-title"><span className="panel-subnr">3.1</span>Target schema (variant A: one schema per run)</b>
+                {panelBadges("3.1")}
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   The target schema determines the export format (cats/spans/ents) and
                   the spaCy pipeline in the config.cfg. Without a schema, the
@@ -3074,8 +3116,9 @@ export default function DataRuns() {
                   </p>
                 )}
               </div>
-              <div className="config-panel" style={{ marginTop: 6 }}>
+              <div className="config-panel" id="panel-3-2" style={{ marginTop: 6 }}>
                 <b className="panel-title"><span className="panel-subnr">3.2</span>Example types (export heads) <HelpBubble helpId="pipeline.example_types" /></b>
+                {panelBadges("3.2")}
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   Selected types determine the export heads: type (examples),
                   relevance (negative/contrastive), relation (triplet pairs with
@@ -3154,12 +3197,9 @@ export default function DataRuns() {
                   />
                 </label>
               </div>
-              <div className="config-panel" style={{ marginTop: 8 }}>
-                <h4 className="panel-heading" style={{ margin: 0, display: "inline" }}>4.1 Field Mapping</h4>
-                <span className="panel-badges">
-                  <span className="badge-req">Mandatory</span>
-                  {healthDot(subHealth("4.1"))}
-                </span>
+              <div className="config-panel" id="panel-4-1" style={{ marginTop: 8 }}>
+                <h4 className="panel-title" style={{ margin: 0, display: "inline" }}><span className="panel-subnr">4.1</span>Field Mapping</h4>
+                {panelBadges("4.1")}
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   Provides the field roles for 4.2 Label Strategy and for the run import:
                   which source field carries the text, the label and the spans. Saved
@@ -3328,13 +3368,10 @@ export default function DataRuns() {
                   </details>
                 )}
               </div>
-              <div className="config-panel" style={{ marginTop: 8 }}>
-                <h4 className="panel-heading" style={{ margin: 0, display: "inline" }}>4.2 Label Strategy</h4>
+              <div className="config-panel" id="panel-4-2" style={{ marginTop: 8 }}>
+                <h4 className="panel-title" style={{ margin: 0, display: "inline" }}><span className="panel-subnr">4.2</span>Label Strategy</h4>
                 <HelpBubble helpId="pipeline.labels" />
-                <span className="panel-badges">
-                  <span className="badge-req">Mandatory</span>
-                  {healthDot(subHealth("4.2"))}
-                </span>
+                {panelBadges("4.2")}
                 <span className="stat-label" style={{ marginLeft: 8, fontWeight: 600 }}>
                   Multi-Label: {isMultiLabel(cfg) ? "active" : "inactive (textcat only)"}
                 </span>
@@ -3848,10 +3885,11 @@ export default function DataRuns() {
                   </div>
                 )}
               </div>
-              <div className="config-panel" style={{ marginTop: 8 }}>
+              <div className="config-panel" id="panel-4-3" style={{ marginTop: 8 }}>
                 <h4 className="panel-title" style={{ margin: 0 }}>
                   <span className="panel-subnr">4.3</span>Edit prompt template <HelpBubble helpId="pipeline.prompt" />
                 </h4>
+                {panelBadges("4.3")}
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   Placeholders: {"{labels}"} and {"{text}"} are replaced during
                   annotation (label vocabulary, example text); {"{text_field}"} and
@@ -3910,8 +3948,9 @@ export default function DataRuns() {
                   Review individually by type (not as a bulk pile)
                 </label>
               </div>
-    <div className="config-panel" style={{ marginBottom: 10 }}>
+    <div className="config-panel" id="panel-5-1" style={{ marginBottom: 10 }}>
       <b className="panel-title"><span className="panel-subnr">5.1</span>Generate/extract training examples via LLM</b>
+      {panelBadges("5.1")}
       <div className="field-row" style={{ flexWrap: "wrap", gap: 12, marginTop: 6, alignItems: "center" }}>
         <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
           <input type="radio" checked={genExMode === "extract"} onChange={() => setGenExMode("extract")} />
@@ -4002,11 +4041,12 @@ export default function DataRuns() {
                 )}
               </p>
               {detail.dataset_id && (
-                <div className="config-panel" style={{ marginTop: 0 }}>
+                <div className="config-panel" id="panel-6-1" style={{ marginTop: 0 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <b className="panel-title">
                       <span className="panel-subnr">6.1</span>Create split <HelpBubble helpId="train-data.create-split" />
                     </b>
+                    {panelBadges("6.1")}
                     <span className="stat-label">stratified train/dev assignment over approved items</span>
                     <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
                       dev ratio
@@ -4055,7 +4095,8 @@ export default function DataRuns() {
               {detail.dataset_id && (
                 <>
                 <h4 className="panel-title"><span className="panel-subnr">6.2</span>SpaCy training files (generated on request)</h4>
-                <div className="config-panel">
+                {panelBadges("6.2")}
+                <div className="config-panel" id="panel-6-2">
                 <table className="table" style={{ marginBottom: 0 }}>
                   <thead>
                     <tr>
@@ -4108,7 +4149,8 @@ export default function DataRuns() {
                 return (
                   <>
                   <h4 className="panel-title"><span className="panel-subnr">6.3</span>Export artifacts (JSONL)</h4>
-                  <div className="config-panel">
+                  {panelBadges("6.3")}
+                  <div className="config-panel" id="panel-6-3">
                   <table className="table" style={{ marginBottom: 0 }}>
                     <thead>
                       <tr>
