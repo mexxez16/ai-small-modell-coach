@@ -713,10 +713,21 @@ fn stage_structured_import(
     let label_map = config.get("label_overrides").cloned().unwrap_or(json!({}));
     // Generic import path: a field mapping for this source (run-config override
     // beats the stored per-source mapping) drives arbitrary JSON shapes.
-    let mapping: Option<crate::routes::import_mapping::FieldMapping> = config
-        .get("mapping")
-        .and_then(|m| serde_json::from_value(m.clone()).ok())
-        .or_else(|| crate::routes::import_mapping::load_mapping(state, source_id));
+    // 4.1 activation checkbox: when the run deactivates field mapping, neither
+    // the run snapshot nor the stored per-source default applies — the import
+    // falls back to the structured (entities) path.
+    let use_field_mapping = config
+        .get("use_field_mapping")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let mapping: Option<crate::routes::import_mapping::FieldMapping> = if use_field_mapping {
+        config
+            .get("mapping")
+            .and_then(|m| serde_json::from_value(m.clone()).ok())
+            .or_else(|| crate::routes::import_mapping::load_mapping(state, source_id))
+    } else {
+        None
+    };
     let out = if let Some(mapping) = &mapping {
         let generic = crate::routes::import_mapping::extract_generic(&doc.content, mapping, dataset_id)?;
         ExtractOutput { items: generic.items, skipped: generic.skipped, stats: generic.stats }
@@ -1027,18 +1038,28 @@ async fn stage_ai_annotate(
     // Field mapping: the run's own snapshot (4.1, stored in the stage config)
     // wins over the per-source default — same precedence as
     // stage_structured_import, so import and annotation never disagree.
-    let annotate_mapping = config
-        .get("mapping")
-        .and_then(|m| serde_json::from_value::<crate::routes::import_mapping::FieldMapping>(m.clone()).ok())
-        .or_else(|| {
-            crate::routes::import_mapping::load_mapping(
-                state,
-                config
-                    .get("source_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default(),
-            )
-        });
+    // Same 4.1 activation gate as stage_structured_import: deactivated means
+    // no mapping at all, so {text_field}/{label_field} stay unrendered.
+    let use_field_mapping = config
+        .get("use_field_mapping")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let annotate_mapping = if use_field_mapping {
+        config
+            .get("mapping")
+            .and_then(|m| serde_json::from_value::<crate::routes::import_mapping::FieldMapping>(m.clone()).ok())
+            .or_else(|| {
+                crate::routes::import_mapping::load_mapping(
+                    state,
+                    config
+                        .get("source_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default(),
+                )
+            })
+    } else {
+        None
+    };
     let base_instruction = match annotate_mapping {
         Some(m) if !m.text.is_empty() => base_instruction
             .replace("{text_field}", &m.text)

@@ -508,6 +508,7 @@ type RunConfig = {
   useFileAnalysis: boolean;
   examplesPerLabel: number;
   useFieldMappingInLabels: boolean;
+  useFieldMapping: boolean;
 };
 
 const DEFAULT_CONFIG: RunConfig = {
@@ -536,6 +537,7 @@ const DEFAULT_CONFIG: RunConfig = {
   useFileAnalysis: false,
   examplesPerLabel: 8,
   useFieldMappingInLabels: true,
+  useFieldMapping: true,
   labelPrompt: "",
   strictLabels: true,
   aiLimit: 0,
@@ -607,9 +609,13 @@ function stagesFromConfig(c: RunConfig, mapping?: MappingState): DataRunStage[] 
       config: {
         source_id: c.sourceId,
         label_overrides: {},
+        // 4.1 activation checkbox: the backend honors this flag for both the
+        // import and the annotation stage (default true when absent).
+        use_field_mapping: c.useFieldMapping,
         // The run owns its field mapping (4.1): snapshot it into the stage
-        // config so re-runs import with exactly this mapping.
-        ...(mapping && mapping.text.trim() ? { mapping: mappingToShape(mapping) } : {}),
+        // config so re-runs import with exactly this mapping. Only when the
+        // mapping is active — a deactivated 4.1 must not leak the snapshot.
+        ...(c.useFieldMapping && mapping && mapping.text.trim() ? { mapping: mappingToShape(mapping) } : {}),
       },
     });
   }
@@ -645,6 +651,10 @@ function stagesFromConfig(c: RunConfig, mapping?: MappingState): DataRunStage[] 
         provider_id: c.providerId,
         // The annotate stage reads the mapping itself: prompt placeholders
         // ({text_field}, {label_field}) render from it before the call.
+        // The run snapshot (4.1) travels with the stage so import and
+        // annotation never disagree; the backend skips it when 4.1 is off.
+        use_field_mapping: c.useFieldMapping,
+        ...(c.useFieldMapping && mapping && mapping.text.trim() ? { mapping: mappingToShape(mapping) } : {}),
         source_id: c.sourceId || undefined,
         // Multi-label: the annotator assigns every applicable label
         // ({"labels": [...]}) instead of exactly one.
@@ -700,6 +710,7 @@ function configFromStages(stages: DataRunStage[]): RunConfig {
     const cfg = stage.config ?? {};
     if (stage.kind === "structured_import" || stage.kind === "ssot_import") {
       c.sourceId = String(cfg.source_id ?? "");
+      if (cfg.use_field_mapping !== undefined) c.useFieldMapping = Boolean(cfg.use_field_mapping);
     } else if (stage.kind === "chunk") {
       c.useChunk = cfg.chunk === undefined ? true : Boolean(cfg.chunk);
       c.chunkStrategy = String(cfg.strategy ?? "paragraph");
@@ -992,6 +1003,13 @@ export default function DataRuns() {
   const [mapEvidence, setMapEvidence] = useState<Record<string, unknown> | null>(null);
   const [labelFieldGuessed, setLabelFieldGuessed] = useState(false);
   const [mapLlmBusy, setMapLlmBusy] = useState(false);
+  // 4.1 prompt preview (mirrors 4.2): rendered live via the preview endpoint,
+  // edits become overrides sent with "Suggest mapping (LLM)".
+  const [mapPromptPreview, setMapPromptPreview] = useState<{ system: string; user: string } | null>(null);
+  const [mapPromptOverride, setMapPromptOverride] = useState<{ system: string; user: string } | null>(null);
+  const [mapPreviewOpen, setMapPreviewOpen] = useState(false);
+  const [mapPreviewLoading, setMapPreviewLoading] = useState(false);
+  const [mapInstruction, setMapInstruction] = useState("");
   const [suggestedFields, setSuggestedFields] = useState<Set<string>>(new Set());
   const [suggestBusy, setSuggestBusy] = useState(false);
 
@@ -1031,7 +1049,11 @@ export default function DataRuns() {
       const res = await fetch(`/api/imports/${cfg.sourceId}/suggest-mapping-llm`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider_id: cfg.providerId, instruction: "" }),
+        body: JSON.stringify({
+          provider_id: cfg.providerId,
+          instruction: mapInstruction,
+          ...(mapPromptOverride ? { system: mapPromptOverride.system, user: mapPromptOverride.user } : {}),
+        }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const d = await res.json();
@@ -1057,6 +1079,32 @@ export default function DataRuns() {
       setMapLlmBusy(false);
     }
   };
+
+  // 4.1 prompt preview: renders the exact suggest-mapping-llm prompt via the
+  // preview endpoint WITHOUT calling the model; edits become overrides.
+  useEffect(() => {
+    if (!mapPreviewOpen || !cfg.sourceId) {
+      setMapPreviewLoading(false);
+      return;
+    }
+    const t = window.setTimeout(() => {
+      setMapPreviewLoading(true);
+      fetch(`/api/imports/${cfg.sourceId}/suggest-mapping-llm/preview`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ instruction: mapInstruction }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d: { system?: string; user?: string } | null) => {
+          if (d && typeof d.system === "string") {
+            setMapPromptPreview({ system: d.system, user: typeof d.user === "string" ? d.user : "" });
+          }
+          setMapPreviewLoading(false);
+        })
+        .catch(() => setMapPreviewLoading(false));
+    }, 600);
+    return () => window.clearTimeout(t);
+  }, [mapPreviewOpen, cfg.sourceId, mapInstruction]);
 
   // M6: optional whole-file LLM analysis for the Pre-Processing card.
   const [fileAnalysis, setFileAnalysis] = useState<{ summary: string; chunks: number } | null>(null);
@@ -1338,14 +1386,14 @@ export default function DataRuns() {
     user_prompt: cfg.labelPrompt,
     provider_id: cfg.providerId,
     self_consistency: selfConsistency,
-    use_mapping: cfg.useFieldMappingInLabels,
+    use_mapping: cfg.useFieldMapping && cfg.useFieldMappingInLabels,
     file_analysis: cfg.useFileAnalysis && cfg.fileAnalysis ? cfg.fileAnalysis : undefined,
     context: {
       run_id: runId ?? "",
       target_component: cfg.targetComponent,
-      label_field: cfg.useFieldMappingInLabels ? mapping.label || "" : "",
-      text_field: cfg.useFieldMappingInLabels ? mapping.text || "" : "",
-      reference_fields: cfg.useFieldMappingInLabels
+      label_field: cfg.useFieldMapping && cfg.useFieldMappingInLabels ? mapping.label || "" : "",
+      text_field: cfg.useFieldMapping && cfg.useFieldMappingInLabels ? mapping.text || "" : "",
+      reference_fields: cfg.useFieldMapping && cfg.useFieldMappingInLabels
         ? mapping.referenceFields.split(",").map((s) => s.trim()).filter(Boolean)
         : [],
       // Effektiver Modus: single_label, wenn das Ziel nicht textcat ist —
@@ -1379,7 +1427,7 @@ export default function DataRuns() {
     return () => window.clearTimeout(t);
     // suggestBody closes over the listed config values; re-render on each change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [previewOpen, cfg.sourceId, cfg.providerId, cfg.labelPrompt, cfg.targetComponent, cfg.targetMode, cfg.exampleTypes, cfg.useFieldMappingInLabels, cfg.useFileAnalysis, cfg.fileAnalysis, mapping.text, mapping.label, mapping.referenceFields, labelMode, runId]);
+  }, [previewOpen, cfg.sourceId, cfg.providerId, cfg.labelPrompt, cfg.targetComponent, cfg.targetMode, cfg.exampleTypes, cfg.useFieldMappingInLabels, cfg.useFieldMapping, cfg.useFileAnalysis, cfg.fileAnalysis, mapping.text, mapping.label, mapping.referenceFields, labelMode, runId]);
 
   const fetchLabelProposals = async () => {
     if (!cfg.sourceId || !cfg.providerId) return;
@@ -1889,6 +1937,7 @@ export default function DataRuns() {
         if (fileDefaults.review_per_type !== undefined) merged.reviewPerType = Boolean(fileDefaults.review_per_type);
         if (fileDefaults.use_file_analysis !== undefined) merged.useFileAnalysis = Boolean(fileDefaults.use_file_analysis);
         if (fileDefaults.use_field_mapping_in_labels !== undefined) merged.useFieldMappingInLabels = Boolean(fileDefaults.use_field_mapping_in_labels);
+        if (fileDefaults.use_field_mapping !== undefined) merged.useFieldMapping = Boolean(fileDefaults.use_field_mapping);
         if (fileDefaults.examples_per_label !== undefined) merged.examplesPerLabel = Number(fileDefaults.examples_per_label);
         if (!detail || !Array.isArray(detail.stages)) {
           setCfg(merged);
@@ -1958,6 +2007,7 @@ export default function DataRuns() {
       useFileAnalysis: "processing",
       examplesPerLabel: "output_settings",
       useFieldMappingInLabels: "processing",
+      useFieldMapping: "processing",
       targetComponent: "output_settings",
       targetMode: "output_settings",
       targetArchitecture: "output_settings",
@@ -1983,6 +2033,7 @@ export default function DataRuns() {
     if (key === "reviewPerType") snake.review_per_type = value;
     if (key === "useFileAnalysis") snake.use_file_analysis = value;
     if (key === "useFieldMappingInLabels") snake.use_field_mapping_in_labels = value;
+    if (key === "useFieldMapping") snake.use_field_mapping = value;
     if (key === "examplesPerLabel") snake.examples_per_label = value;
     if (key === "targetComponent" || key === "targetMode" || key === "targetArchitecture") {
       snake.target_schema = {
@@ -2205,6 +2256,9 @@ export default function DataRuns() {
   /** Health of the 4.x sub-stages (4.1 Field Mapping, 4.2 Label Strategy). */
   const subHealth = (nr: string): StageHealth => {
     if (nr === "4.1") {
+      if (!cfg.useFieldMapping) {
+        return { level: "neutral", reason: "Field mapping deactivated — the import runs without field roles (structured path)." };
+      }
       return mapping.text.trim()
         ? { level: "ok", reason: `Text field "${mapping.text}" mapped.` }
         : { level: "error", reason: "No text field mapped — the import breaks here." };
@@ -2263,7 +2317,7 @@ export default function DataRuns() {
     { nr: "3.1", title: "Target schema", sub: true, mandatory: false, health: cfg.targetComponent ? okH("Target schema selected.") : warnH("No target schema — export heads follow example types.") },
     { nr: "3.2", title: "Example types", sub: true, mandatory: true, health: cfg.exampleTypes.length > 0 ? okH(`${cfg.exampleTypes.length} types selected.`) : warnH("No example types selected.") },
     { nr: "4", title: "Data Processing", mandatory: true, health: cardHealth("4").health },
-    { nr: "4.1", title: "Field Mapping", sub: true, mandatory: true, health: subHealth("4.1") },
+    { nr: "4.1", title: "Field Mapping", sub: true, mandatory: false, health: subHealth("4.1") },
     { nr: "4.2", title: "Label Strategy", sub: true, mandatory: true, health: subHealth("4.2"), executed: executedKinds.has("ai_annotate") },
     { nr: "4.3", title: "Edit prompt template", sub: true, mandatory: false, health: cfg.instruction.trim() || cfg.labelPrompt.trim() ? okH("Prompt template present.") : neutralH("Optional — default template used.") },
     { nr: "5", title: "Examples Curation (Human Check)", mandatory: false, health: cardHealth("5").health },
@@ -2359,6 +2413,7 @@ export default function DataRuns() {
           label_analysis_prompt: cfg.labelPrompt,
           use_file_analysis: cfg.useFileAnalysis,
           use_field_mapping_in_labels: cfg.useFieldMappingInLabels,
+          use_field_mapping: cfg.useFieldMapping,
           strict_labels: cfg.strictLabels,
           limit: cfg.aiLimit,
           model: cfg.modelOverride,
@@ -2421,6 +2476,7 @@ export default function DataRuns() {
     if (values.review_per_type !== undefined) next.reviewPerType = Boolean(values.review_per_type);
     if (values.use_file_analysis !== undefined) next.useFileAnalysis = Boolean(values.use_file_analysis);
     if (values.use_field_mapping_in_labels !== undefined) next.useFieldMappingInLabels = Boolean(values.use_field_mapping_in_labels);
+    if (values.use_field_mapping !== undefined) next.useFieldMapping = Boolean(values.use_field_mapping);
     if (values.examples_per_label !== undefined) next.examplesPerLabel = Number(values.examples_per_label);
     if (values.target_schema !== undefined) {
       const t = values.target_schema as
@@ -3242,6 +3298,25 @@ export default function DataRuns() {
                   source default in <code>data/mappings/&lt;source-id&gt;.json</code> (auto-loaded
                   when a source is selected; also selectable in the dropdown above).
                 </p>
+                <div className="field-row" style={{ marginTop: 6, gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <label
+                    style={{ display: "flex", alignItems: "center", gap: 5 }}
+                    title="When off, the run import and the annotation ignore all field roles (run snapshot and source default) and use the structured path; 4.2 cannot use the mapping either"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={cfg.useFieldMapping}
+                      onChange={(e) => updateAndPersist("useFieldMapping", e.target.checked)}
+                    />
+                    Field mapping active for this run
+                  </label>
+                  <span className="stat-label">
+                    {cfg.useFieldMapping
+                      ? "On: import and 4.2 use the field roles below."
+                      : "Off: import uses the structured path without field roles; 4.2 ignores the mapping."}
+                  </span>
+                </div>
+                <fieldset disabled={!cfg.useFieldMapping} style={{ border: "none", padding: 0, margin: 0, minWidth: 0 }}>
                 <div className="field-row" style={{ marginTop: 6, flexWrap: "wrap", gap: 8, alignItems: "center" }}>
                   <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
                     <span className="stat-label" style={{ margin: 0 }}>Saved maps</span>
@@ -3287,7 +3362,7 @@ export default function DataRuns() {
                     </thead>
                     <tbody>
                       <tr>
-                        <td><b>Text</b> (mandatory)</td>
+                        <td><b>Text</b> (required when mapping is active)</td>
                         <td>
                           <input
                             className={`input${suggestedFields.has("text") ? " is-suggested" : ""}`}
@@ -3356,7 +3431,7 @@ export default function DataRuns() {
                     </tbody>
                   </table>
                 </details>
-                {!mapping.text.trim() && (
+                {cfg.useFieldMapping && !mapping.text.trim() && (
                   <p className="stat-label" style={{ marginTop: 6, color: "var(--color-danger)" }}>
                     Text field is required — without it the import breaks here (red dot in Stages).
                   </p>
@@ -3391,6 +3466,74 @@ export default function DataRuns() {
                     Save as source default
                   </button>
                 </div>
+                <details
+                  style={{ marginTop: 8 }}
+                  onToggle={(e) => setMapPreviewOpen(e.currentTarget.open)}
+                >
+                  <summary style={{ cursor: "pointer", fontSize: 12 }}>
+                    <b>Prompt preview</b> — live rendered, editable before the call
+                  </summary>
+                  <p className="stat-label" style={{ marginTop: 2 }}>
+                    Rendered from the current source (schema evidence + content excerpt) via
+                    the preview endpoint — no model call. Edits are sent as overrides with
+                    &quot;Suggest mapping (LLM)&quot;.
+                  </p>
+                  {!cfg.sourceId && (
+                    <p className="stat-label" style={{ color: "var(--color-warning)" }}>
+                      Select a source in card 1 to render the preview.
+                    </p>
+                  )}
+                  <label style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 6 }}>
+                    <span className="stat-label" style={{ margin: 0 }}>Additional instruction</span>
+                    <input
+                      className="input"
+                      style={{ flex: 1, minWidth: 160 }}
+                      placeholder="Optional — appended to the user prompt"
+                      value={mapInstruction}
+                      onChange={(e) => setMapInstruction(e.target.value)}
+                    />
+                  </label>
+                  {mapPreviewLoading && !mapPromptPreview && (
+                    <p className="stat-label" style={{ marginTop: 6 }}>Rendering preview…</p>
+                  )}
+                  <p className="panel-title" style={{ marginTop: 6 }}>System prompt</p>
+                  <CodeEditor
+                    value={mapPromptOverride?.system ?? mapPromptPreview?.system ?? ""}
+                    onChange={(v) =>
+                      setMapPromptOverride((prev) => ({
+                        system: v,
+                        user: prev?.user ?? mapPromptPreview?.user ?? "",
+                      }))
+                    }
+                    rows={8}
+                    minHeight={120}
+                    readOnly={!cfg.sourceId}
+                  />
+                  <p className="panel-title" style={{ marginTop: 6 }}>User prompt</p>
+                  <CodeEditor
+                    value={mapPromptOverride?.user ?? mapPromptPreview?.user ?? ""}
+                    onChange={(v) =>
+                      setMapPromptOverride((prev) => ({
+                        system: prev?.system ?? mapPromptPreview?.system ?? "",
+                        user: v,
+                      }))
+                    }
+                    rows={10}
+                    minHeight={160}
+                    readOnly={!cfg.sourceId}
+                  />
+                  <div className="field-row" style={{ gap: 8, marginTop: 6, alignItems: "center" }}>
+                    <button
+                      className="button button-ghost"
+                      onClick={() => {
+                        setMapPromptOverride(null);
+                        setMapPromptPreview(null);
+                      }}
+                    >
+                      Reset to rendered prompt
+                    </button>
+                  </div>
+                </details>
                 {mappingNote && <p className="stat-label" style={{ marginTop: 4 }}>{mappingNote}</p>}
                 {mapEvidence && (
                   <details style={{ marginTop: 4 }}>
@@ -3403,6 +3546,7 @@ export default function DataRuns() {
                     />
                   </details>
                 )}
+                </fieldset>
               </div>
               <div className="config-panel" id="panel-4-2" style={{ marginTop: 8 }}>
                 <h4 className="panel-title" style={{ margin: 0, display: "inline" }}><span className="panel-subnr">4.2</span>Label Strategy</h4>
@@ -3412,7 +3556,7 @@ export default function DataRuns() {
                   Multi-Label: {isMultiLabel(cfg) ? "active" : "inactive (textcat only)"}
                 </span>
                 <p className="stat-label" style={{ marginTop: 2 }}>
-                  Uses the field map from 4.1 Field Mapping — current roles: text &quot;{mapping.text || "—"}&quot;,
+                  {cfg.useFieldMapping ? "Uses" : "Does not use (4.1 deactivated)"} the field map from 4.1 Field Mapping — current roles: text &quot;{mapping.text || "—"}&quot;,
                   label &quot;{mapping.label || "—"}&quot;, reference &quot;{mapping.referenceFields || "—"}&quot;.
                   Load a saved map in 4.1 to switch.
                 </p>
@@ -3549,10 +3693,16 @@ export default function DataRuns() {
                     <input
                       type="checkbox"
                       checked={cfg.useFieldMappingInLabels}
+                      disabled={!cfg.useFieldMapping}
                       onChange={(e) => updateAndPersist("useFieldMappingInLabels", e.target.checked)}
                     />
                     Use field mapping from 4.1 in the label prompt
                   </label>
+                  {!cfg.useFieldMapping && (
+                    <span className="stat-label" style={{ color: "var(--color-warning)" }}>
+                      Field mapping is deactivated in 4.1 — this checkbox has no effect.
+                    </span>
+                  )}
                   <span className="stat-label">
                     Current roles: text &quot;{mapping.text || "—"}&quot;, label &quot;{mapping.label || "—"}&quot;
                     {cfg.useFieldMappingInLabels ? " (rendered into the prompt)" : " (NOT rendered — checkbox off)"}
@@ -3925,7 +4075,7 @@ export default function DataRuns() {
                 )}
               </div>
               <div className="config-panel" id="panel-4-3" style={{ marginTop: 8 }}>
-                <h4 className="panel-title" style={{ margin: 0 }}>
+                <h4 className="panel-title" style={{ margin: 0, display: "inline" }}>
                   <span className="panel-subnr">4.3</span>Edit prompt template <HelpBubble helpId="pipeline.prompt" />
                 </h4>
                 {panelBadges("4.3")}

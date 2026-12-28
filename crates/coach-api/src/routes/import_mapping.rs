@@ -1687,6 +1687,38 @@ pub async fn file_stats(
     })))
 }
 
+
+/// Builds the M1 mapping-suggestion prompts (system + user) from the source
+/// document. Single source of truth for the real call and the preview
+/// endpoint — they can never drift apart. Returns (system, user, evidence,
+/// row_count).
+fn build_mapping_llm_prompts(
+    doc_name: &str,
+    doc_content: &str,
+    instruction: &str,
+    data_dir: &std::path::Path,
+) -> (String, String, Value, usize) {
+    let root: Value = serde_json::from_str(doc_content).unwrap_or(Value::Null);
+    let pcfg = crate::pipeline_config::PipelineConfig::load(data_dir);
+    let evidence = schema_evidence(&root, pcfg.schema_sample_cap());
+    let rows = collect_rows(&root);
+    let budget = 60_000usize;
+    let excerpt = excerpt_strategic(doc_content, budget);
+    let system = "You are a Machine Learning Engineer preparing a data import. Analyze the source file below and propose a FIELD MAPPING: which field holds the item text, which holds the class label (if any), which holds span annotations, which fields to pass through, and which are reference/context fields (hierarchy like parent/category). Choose EXACT field names from the schema evidence. Respond ONLY with JSON: {\"mapping\": {\"text\": \"…\", \"label\": \"…\"|null, \"spans\": \"…\"|null, \"spans_key\": \"…\"|null, \"passthrough\": [...], \"reference_fields\": [...]}, \"notes\": \"…\"}. label=null when the data has no label field. reference_fields carry hierarchy/context — never the item text.".to_string();
+    let user = format!(
+        "File: {} ({} chars, {} row objects).\n\nSchema evidence (object keys with distinct counts and sample values):\n{}\n\nContent excerpt ({} of {} chars):\n{}\n\nAdditional instruction:\n{}",
+        doc_name,
+        doc_content.chars().count(),
+        rows.len(),
+        serde_json::to_string_pretty(&evidence).unwrap_or_default(),
+        excerpt.chars().count(),
+        doc_content.chars().count(),
+        excerpt,
+        instruction
+    );
+    (system, user, evidence, rows.len())
+}
+
 /// `POST /api/imports/{source_id}/suggest-mapping-llm` — M1: the LLM analyzes
 /// the source file (full content when it fits, strategic head/middle/tail
 /// excerpt plus deterministic schema evidence otherwise) and proposes a field
@@ -1696,6 +1728,12 @@ pub struct SuggestMappingLlmRequest {
     pub provider_id: String,
     #[serde(default)]
     pub instruction: String,
+    /// Optional overrides from the 4.1 prompt preview — when present they
+    /// replace the rendered prompts (the user edited them before the call).
+    #[serde(default)]
+    pub system: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
 }
 
 pub async fn suggest_mapping_llm(
@@ -1711,24 +1749,11 @@ pub async fn suggest_mapping_llm(
         .ok_or_else(|| {
             coach_core::CoreError::InvalidQuery(format!("unknown provider {}", body.provider_id))
         })?;
-    let root: Value = serde_json::from_str(&doc.content).unwrap_or(Value::Null);
-    let pcfg = crate::pipeline_config::PipelineConfig::load(&state.data_dir);
-    let evidence = schema_evidence(&root, pcfg.schema_sample_cap());
-    let rows = collect_rows(&root);
-    let budget = 60_000usize;
-    let excerpt = excerpt_strategic(&doc.content, budget);
-    let system = "You are a Machine Learning Engineer preparing a data import. Analyze the source file below and propose a FIELD MAPPING: which field holds the item text, which holds the class label (if any), which holds span annotations, which fields to pass through, and which are reference/context fields (hierarchy like parent/category). Choose EXACT field names from the schema evidence. Respond ONLY with JSON: {\"mapping\": {\"text\": \"…\", \"label\": \"…\"|null, \"spans\": \"…\"|null, \"spans_key\": \"…\"|null, \"passthrough\": [...], \"reference_fields\": [...]}, \"notes\": \"…\"}. label=null when the data has no label field. reference_fields carry hierarchy/context — never the item text.".to_string();
-    let user = format!(
-        "File: {} ({} chars, {} row objects).\n\nSchema evidence (object keys with distinct counts and sample values):\n{}\n\nContent excerpt ({} of {} chars):\n{}\n\nAdditional instruction:\n{}",
-        doc.name,
-        doc.content.chars().count(),
-        rows.len(),
-        serde_json::to_string_pretty(&evidence).unwrap_or_default(),
-        excerpt.chars().count(),
-        doc.content.chars().count(),
-        excerpt,
-        body.instruction
-    );
+    let (built_system, built_user, evidence, row_count) =
+        build_mapping_llm_prompts(&doc.name, &doc.content, &body.instruction, &state.data_dir);
+    // User edits from the 4.1 prompt preview win over the rendered prompts.
+    let system = body.system.clone().unwrap_or(built_system);
+    let user = body.user.clone().unwrap_or(built_user);
     let messages = vec![
         json!({ "role": "system", "content": system }),
         json!({ "role": "user", "content": user }),
@@ -1741,8 +1766,28 @@ pub async fn suggest_mapping_llm(
         "mapping": parsed.as_ref().and_then(|p| p.get("mapping").cloned()).unwrap_or(Value::Null),
         "notes": parsed.as_ref().and_then(|p| p.get("notes").cloned()).unwrap_or(Value::Null),
         "evidence": evidence,
-        "rows": rows.len(),
+        "rows": row_count,
     })))
+}
+
+/// `POST /api/imports/{source_id}/suggest-mapping-llm/preview` — renders the
+/// M1 mapping-suggestion prompts WITHOUT calling the model, so 4.1 can show
+/// a live, editable preview before "Suggest mapping (LLM)".
+#[derive(Debug, Deserialize)]
+pub struct SuggestMappingLlmPreviewRequest {
+    #[serde(default)]
+    pub instruction: String,
+}
+
+pub async fn suggest_mapping_llm_preview(
+    AxumState(state): AxumState<AppState>,
+    AxumPath(source_id): AxumPath<String>,
+    Json(body): Json<SuggestMappingLlmPreviewRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let doc = state.storage.get_source_doc(&source_id)?;
+    let (system, user, _evidence, _rows) =
+        build_mapping_llm_prompts(&doc.name, &doc.content, &body.instruction, &state.data_dir);
+    Ok(Json(json!({ "system": system, "user": user })))
 }
 
 /// `POST /api/imports/{source_id}/analyze-file` — M6: optional LLM analysis of
