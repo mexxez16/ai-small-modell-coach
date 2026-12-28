@@ -113,7 +113,7 @@ function ReviewCurationBlock({
 
       {(reviewMode === "both" || reviewMode === "table") && (
         <>
-        <h4 className="card-section-title">Review table</h4>
+        <h4 className="panel-title">Review table</h4>
       <div className="config-panel">
       <div className="table-scroll">
       <table className="table" style={{ marginTop: 0, marginBottom: 0 }}>
@@ -157,7 +157,7 @@ function ReviewCurationBlock({
       </>
       )}
       <div className="config-panel" style={{ marginTop: 14 }}>        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <h4 className="card-section-title" style={{ margin: 0 }}>Bulk actions per label</h4>
+          <h4 className="panel-title" style={{ margin: 0 }}>Bulk actions per label</h4>
           <button
             className="button button-primary"
             disabled={raw.length === 0}
@@ -2748,7 +2748,7 @@ export default function DataRuns() {
                 </p>
               )}
               <div className="config-panel" style={{ marginTop: 6 }}>
-                <b><span className="panel-subnr">1.1</span>Source format (xlsx/csv → JSON)</b>
+                <b className="panel-title"><span className="panel-subnr">1.1</span>Source format (xlsx/csv → JSON)</b>
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   Excel/text tables are converted once into a JSON source and set as
                   the source — the pipeline then works exclusively with JSON.
@@ -2779,7 +2779,7 @@ export default function DataRuns() {
             <>
             <>
               <div className="config-panel" style={{ marginTop: 6 }}>
-                <b><span className="panel-subnr">2.1</span>File length analysis (deterministic)</b>
+                <b className="panel-title"><span className="panel-subnr">2.1</span>File length analysis (deterministic)</b>
                 {fileStats ? (
                   <p className="stat-label" style={{ marginTop: 2 }}>
                     {fileStats.file}: {fileStats.chars.toLocaleString()} chars ({fileStats.bytes.toLocaleString()} B) · {fileStats.rows} rows ·
@@ -2795,7 +2795,7 @@ export default function DataRuns() {
                 )}
               </div>
               <div className="config-panel" style={{ marginTop: 6 }}>
-                <b><span className="panel-subnr">2.2</span>LLM file analysis</b>
+                <b className="panel-title"><span className="panel-subnr">2.2</span>LLM file analysis</b>
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   Optional: the LLM reads the whole source file (chunked when it exceeds the
                   context window, then map-reduce) and summarizes schema, label candidates and
@@ -2830,7 +2830,7 @@ export default function DataRuns() {
                 )}
               </div>
               <div className="config-panel" style={{ marginTop: 6 }}>
-                <b><span className="panel-subnr">2.3</span>Pre-processing options</b>
+                <b className="panel-title"><span className="panel-subnr">2.3</span>Pre-processing options</b>
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   Deterministic transformations before chunking. Only runs when the run has a current source file (step 1).
                 </p>
@@ -2920,7 +2920,7 @@ export default function DataRuns() {
               </div>
               <div className="config-panel" style={{ marginTop: 6 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <b><span className="panel-subnr">2.4</span>Chunking</b>
+                  <b className="panel-title"><span className="panel-subnr">2.4</span>Chunking</b>
                   <label style={{ display: "flex", alignItems: "center", gap: 5, fontWeight: 400 }}>
                     <input
                       type="checkbox"
@@ -2990,7 +2990,7 @@ export default function DataRuns() {
             <>
             <>
               <div className="config-panel">
-                <b><span className="panel-subnr">3.1</span>Target schema (variant A: one schema per run)</b>
+                <b className="panel-title"><span className="panel-subnr">3.1</span>Target schema (variant A: one schema per run)</b>
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   The target schema determines the export format (cats/spans/ents) and
                   the spaCy pipeline in the config.cfg. Without a schema, the
@@ -3070,7 +3070,7 @@ export default function DataRuns() {
                 )}
               </div>
               <div className="config-panel" style={{ marginTop: 6 }}>
-                <b><span className="panel-subnr">3.2</span>Example types (export heads) <HelpBubble helpId="pipeline.example_types" /></b>
+                <b className="panel-title"><span className="panel-subnr">3.2</span>Example types (export heads) <HelpBubble helpId="pipeline.example_types" /></b>
                 <p className="stat-label" style={{ marginTop: 2 }}>
                   Selected types determine the export heads: type (examples),
                   relevance (negative/contrastive), relation (triplet pairs with
@@ -3407,7 +3407,7 @@ export default function DataRuns() {
                 </div>
                 {labelMode === "llm" && (
                   <div style={{ marginTop: 8 }}>
-                    <h4 className="card-section-title" style={{ margin: 0 }}>
+                    <h4 className="panel-title" style={{ margin: 0 }}>
                       User prompt for the label analysis <HelpBubble helpId="pipeline.labels" />
                     </h4>
                     <div className="field-row" style={{ gap: 8, marginTop: 4 }}>
@@ -3452,7 +3452,7 @@ export default function DataRuns() {
                 )}
                 {labelMode === "llm" && labelProposals.length > 0 && (
                   <div style={{ marginTop: 8 }}>
-                    <h4 className="card-section-title" style={{ margin: 0 }}>LLM suggestions</h4>
+                    <h4 className="panel-title" style={{ margin: 0 }}>LLM suggestions</h4>
                     <div className="field-row" style={{ gap: 8, marginTop: 4, flexWrap: "wrap", alignItems: "center" }}>
                       <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
                         <span className="stat-label" style={{ margin: 0 }}>Saved sets</span>
@@ -3601,7 +3601,7 @@ export default function DataRuns() {
                     </div>
                     {vocabCheck && vocabApply && (
                       <div className="config-panel" style={{ marginTop: 8 }}>
-                        <b style={{ fontSize: 13 }}>
+                        <b className="panel-title">
                           Match against file vocabulary (field: {vocabCheck.field})
                         </b>
                         <p className="stat-label" style={{ marginTop: 2 }}>
@@ -3759,7 +3759,7 @@ export default function DataRuns() {
                 )}
               </div>
               <div className="config-panel" style={{ marginTop: 8 }}>
-                <h4 className="card-section-title" style={{ margin: 0 }}>
+                <h4 className="panel-title" style={{ margin: 0 }}>
                   <span className="panel-subnr">4.3</span>Edit prompt template <HelpBubble helpId="pipeline.prompt" />
                 </h4>
                 <p className="stat-label" style={{ marginTop: 2 }}>
@@ -3821,7 +3821,7 @@ export default function DataRuns() {
                 </label>
               </div>
     <div className="config-panel" style={{ marginBottom: 10 }}>
-      <b style={{ fontSize: 13 }}><span className="panel-subnr">5.1</span>Generate/extract training examples via LLM</b>
+      <b className="panel-title"><span className="panel-subnr">5.1</span>Generate/extract training examples via LLM</b>
       <div className="field-row" style={{ flexWrap: "wrap", gap: 12, marginTop: 6, alignItems: "center" }}>
         <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
           <input type="radio" checked={genExMode === "extract"} onChange={() => setGenExMode("extract")} />
@@ -3914,7 +3914,7 @@ export default function DataRuns() {
               {detail.dataset_id && (
                 <div className="config-panel" style={{ marginTop: 0 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <b>
+                    <b className="panel-title">
                       <span className="panel-subnr">6.1</span>Create split <HelpBubble helpId="train-data.create-split" />
                     </b>
                     <span className="stat-label">stratified train/dev assignment over approved items</span>
@@ -3964,7 +3964,7 @@ export default function DataRuns() {
               )}
               {detail.dataset_id && (
                 <>
-                <h4 className="card-section-title"><span className="panel-subnr">6.2</span>SpaCy training files (generated on request)</h4>
+                <h4 className="panel-title"><span className="panel-subnr">6.2</span>SpaCy training files (generated on request)</h4>
                 <div className="config-panel">
                 <table className="table" style={{ marginBottom: 0 }}>
                   <thead>
@@ -4017,7 +4017,7 @@ export default function DataRuns() {
                 if (heads.length === 0) return null;
                 return (
                   <>
-                  <h4 className="card-section-title"><span className="panel-subnr">6.3</span>Export artifacts (JSONL)</h4>
+                  <h4 className="panel-title"><span className="panel-subnr">6.3</span>Export artifacts (JSONL)</h4>
                   <div className="config-panel">
                   <table className="table" style={{ marginBottom: 0 }}>
                     <thead>
@@ -4077,7 +4077,7 @@ export default function DataRuns() {
               {detail.results && Object.keys(detail.results).length > 0 ? (
                 <>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 14, marginBottom: 4 }}>
-                  <h4 className="card-section-title" style={{ margin: 0 }}>Execution log</h4>
+                  <h4 className="panel-title" style={{ margin: 0 }}>Execution log</h4>
                   <div style={{ display: "flex", gap: 6 }}>
                     <button className="button button-ghost" onClick={() => void copyLog()}>Copy</button>
                     <button className="button button-ghost" onClick={() => void revealLogFile()}>Open as file</button>

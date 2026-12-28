@@ -1522,6 +1522,16 @@ a:hover {
 
 /* --- Pipeline sub-numbering, panel headings, stage badges (4.1/4.2 rework) --- */
 
+/* Unified config-panel titles across all cards (theme variables, readable
+   in every theme). 4.1/4.2 keep the larger .panel-heading below. */
+.panel-title {
+  font-size: var(--text-sm);
+  font-weight: 700;
+  color: var(--color-text);
+  letter-spacing: 0.01em;
+}
+h4.panel-title { margin: 10px 0 4px; }
+
 /* Larger, uniform, theme-readable headings for numbered sub-panels (4.1, 4.2). */
 .panel-heading {
   font-size: var(--text-md);
