@@ -63,6 +63,7 @@
   --font-mono:
     ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
 
+  --text-2xs: 12px;
   --text-xs: 12.5px;
   --text-sm: 14.5px;
   --text-md: 16px;

@@ -1330,6 +1330,7 @@ export default function DataRuns() {
   const [promptPreview, setPromptPreview] = useState<{ system: string; user: string } | null>(null);
   const [promptOverride, setPromptOverride] = useState<{ system: string; user: string } | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewLoading, setPreviewLoading] = useState(false);
 
   // One body builder for the real call AND the live preview — they can never
   // drift apart. useFieldMappingInLabels (4.2 checkbox) gates the 4.1 roles.
@@ -1355,8 +1356,12 @@ export default function DataRuns() {
   });
 
   useEffect(() => {
-    if (!previewOpen || !cfg.sourceId || labelMode !== "llm") return;
+    if (!previewOpen || !cfg.sourceId || labelMode !== "llm") {
+      setPreviewLoading(false);
+      return;
+    }
     const t = window.setTimeout(() => {
+      setPreviewLoading(true);
       fetch(`/api/imports/${cfg.sourceId}/suggest-labels/preview`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1367,8 +1372,9 @@ export default function DataRuns() {
           if (d && typeof d.system === "string") {
             setPromptPreview({ system: d.system, user: typeof d.user === "string" ? d.user : "" });
           }
+          setPreviewLoading(false);
         })
-        .catch(() => {});
+        .catch(() => setPreviewLoading(false));
     }, 600);
     return () => window.clearTimeout(t);
     // suggestBody closes over the listed config values; re-render on each change.
@@ -2677,7 +2683,7 @@ export default function DataRuns() {
                         </span>
                       </div>
                     ))}
-                  <div className="dash-stage-row" style={{ color: "var(--color-text-faint)", fontSize: 11, marginTop: 4 }}>
+                  <div className="dash-stage-row" style={{ color: "var(--color-text-faint)", fontSize: 12, marginTop: 4 }}>
                     <span className="dash-stage-dot is-ok" /> correct
                     <span className="dash-stage-dot is-warn" style={{ marginLeft: 10 }} /> suboptimal
                     <span className="dash-stage-dot is-error" style={{ marginLeft: 10 }} /> breaks here
@@ -3177,7 +3183,7 @@ export default function DataRuns() {
                       {genEx && cfg.sourceId && cfg.providerId && (
                         <button
                           className="button button-ghost"
-                          style={{ padding: "0 6px", fontSize: 11 }}
+                          style={{ padding: "0 6px", fontSize: 12 }}
                           title={`Regenerate only this example type (${t.key}) and merge into the raw response`}
                           onClick={() => void callGenEx([t.key])}
                         >
@@ -3350,6 +3356,11 @@ export default function DataRuns() {
                     </tbody>
                   </table>
                 </details>
+                {!mapping.text.trim() && (
+                  <p className="stat-label" style={{ marginTop: 6, color: "var(--color-danger)" }}>
+                    Text field is required — without it the import breaks here (red dot in Stages).
+                  </p>
+                )}
                 <div className="field-row" style={{ marginTop: 6, flexWrap: "wrap", gap: 8 }}>
                   <button
                     className="button"
@@ -3475,6 +3486,9 @@ export default function DataRuns() {
                         <p className="stat-label" style={{ color: "var(--color-warning)" }}>
                           Select a source in card 1 to render the preview.
                         </p>
+                      )}
+                      {previewLoading && !promptPreview && (
+                        <p className="stat-label" style={{ marginTop: 6 }}>Rendering preview…</p>
                       )}
                       <p className="panel-title" style={{ marginTop: 6 }}>System prompt</p>
                       <CodeEditor

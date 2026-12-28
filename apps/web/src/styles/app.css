@@ -220,7 +220,7 @@ a:hover {
 .score-bar-text {
   position: absolute;
   left: 8px;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1;
   color: var(--color-text);
   font-weight: 600;
@@ -1410,7 +1410,7 @@ a:hover {
   border-radius: var(--radius-sm, 6px);
   border: 1px solid var(--color-border);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-2xs);
   white-space: pre-wrap;
   overflow-x: auto;
 }
@@ -1536,7 +1536,7 @@ h4.panel-title { margin: 10px 0 4px; }
 .panel-badges { display: inline-flex; gap: 6px; align-items: center; margin-left: 10px; vertical-align: middle; }
 .badge-req, .badge-opt {
   display: inline-block; padding: 1px 7px; border-radius: 999px;
-  font-size: 10.5px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
+  font-size: var(--text-2xs); font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
   border: 1px solid var(--color-border, #d0d7de);
 }
 .badge-req { color: var(--color-accent); border-color: var(--color-accent); }
@@ -1598,8 +1598,9 @@ h4.panel-title { margin: 12px 0 6px; }
 /* Collapse/Expand chevron for card rows in the Stages list (CSS triangle). */
 .stage-chevron {
   flex: 0 0 auto;
-  width: 14px;
-  height: 14px;
+  width: 28px;
+  height: 28px;
+  margin: -7px;
   padding: 0;
   background: none;
   border: none;
@@ -1609,8 +1610,8 @@ h4.panel-title { margin: 12px 0 6px; }
 .stage-chevron::before {
   content: "";
   position: absolute;
-  left: 4px;
-  top: 4px;
+  left: 11px;
+  top: 11px;
   width: 0;
   height: 0;
   border-top: 4px solid transparent;
@@ -1621,3 +1622,4 @@ h4.panel-title { margin: 12px 0 6px; }
 .stage-chevron.open::before { transform: rotate(90deg); }
 .stage-chevron:hover::before { border-left-color: var(--color-accent); }
 .stage-chevron-spacer { flex: 0 0 auto; width: 14px; }
+.pipeline-overview-row { min-height: 28px; }
