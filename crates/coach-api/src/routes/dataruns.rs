@@ -1066,9 +1066,9 @@ async fn stage_ai_annotate(
             .replace("{label_field}", m.label.as_deref().unwrap_or("")),
         _ => base_instruction.to_string(),
     };
-    // Prompt + Beispiele aus der Label-Strategie (Karte 4): konkrete
-    // Beispiele des Users erreichen damit die Annotation-Stage 4 — vorher
-    // blieb dieses Feld nur im Suggestions-Call hängen.
+    // Prompt + examples from the label strategy (card 4): concrete user
+    // examples thus reach annotation stage 4 — previously this field only
+    // lived in the suggestions call.
     let analysis_prompt = config
         .get(crate::routes::LABEL_ANALYSIS_PROMPT_KEY)
         .and_then(|v| v.as_str())
@@ -1082,10 +1082,10 @@ async fn stage_ai_annotate(
             "{base_instruction}\n\nLabel analysis prompt and examples from the labeling step:\n{analysis_prompt}"
         )
     };
-    // LLM file analysis (Pre-Processing, Karte 2): nur wenn der Run das
-    // explizit aktiviert hat (use_file_analysis), fließt sie in die
-    // Annotate-Instruction ein — derselbe Text, den auch die Label-Strategie
-    // und die Example-Curation sehen.
+    // LLM file analysis (pre-processing, card 2): only when the run
+    // explicitly enabled it (use_file_analysis) does it flow into the
+    // annotate instruction — the same text the label strategy
+    // and the example curation see.
     let use_file_analysis = config
         .get(crate::routes::USE_FILE_ANALYSIS_KEY)
         .and_then(|v| v.as_bool())
@@ -1111,7 +1111,7 @@ async fn stage_ai_annotate(
         // multi_label flows from the run config (target schema), so the
         // annotate stage validates/prompts accordingly.
         "multi_label": config.get("multi_label").and_then(|v| v.as_bool()).unwrap_or(false),
-        // Deterministischer Vokabular-Check — vom User abschaltbar (Karte 4).
+        // Deterministic vocabulary check — user-switchable (card 4).
         "strict_labels": config.get("strict_labels").and_then(|v| v.as_bool()).unwrap_or(true),
         "model": config.get("model").and_then(|v| v.as_str()).map(|s| s.to_string()),
         // Rendered into the default instruction template's frontmatter.

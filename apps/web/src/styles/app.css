@@ -195,7 +195,7 @@ a:hover {
 }
 .arch-card b { font-family: var(--font-mono); font-size: 12.5px; display: block; margin-bottom: 6px; }
 .arch-item-wrap:hover .arch-card { display: block; }
-/* Nah am rechten Viewport-Rand: Detail-Karte nach links aufklappen. */
+/* Near the right viewport edge: open the detail card to the left. */
 .arch-flip-left .arch-card { left: auto; right: calc(100% + 8px); }
 .arch-card dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; }
 .arch-card dt { color: var(--color-text-faint); font-size: var(--text-xs, 11px); padding-top: 2px; }
@@ -1447,7 +1447,7 @@ a:hover {
 }
 
 
-/* Chat-Markdown: Reply-Blöcke, Listen, Inline-Code, Anhänge, Controls */
+/* Chat markdown: reply blocks, lists, inline code, attachments, controls */
 .chat-turn { margin: 0 0 var(--space-3); }
 .chat-reply { margin-top: 2px; }
 .chat-reply p, .chat-answer-para { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { api, type DataRun, type DataRunStage, type DataSession, type SourceDoc } from "../api/client";
 import CodeEditor from "../components/CodeEditor";
 import HelpBubble from "../components/HelpBubble";
+import { PromptPreviewDetails, usePromptPreview } from "../components/PromptPreview";
 import PromptChatBox from "../components/PromptChatBox";
 import ReviewDeck from "../components/ReviewDeck";
 import { itemStatusBadge, shortDate, statusBadge } from "../format";
@@ -549,12 +550,12 @@ const DEFAULT_CONFIG: RunConfig = {
   targetArchitecture: "",
 };
 
-/** Multi-Label ist eine textcat-Eigenschaft (exclusive_classes=false) — eine
- * einzige Quelle der Wahrheit für Gate, Badges und den LLM-Kontext. */
+/** Multi-label is a textcat property (exclusive_classes=false) — a
+ * single source of truth for gate, badges and the LLM context. */
 const isMultiLabel = (c: { targetComponent: string; targetMode: string }) =>
   c.targetComponent === "textcat" && c.targetMode === "multi_label";
 
-/** Antwort des /check-vocabulary-Endpunkts (deterministisch, kein LLM). */
+/** Response of the /check-vocabulary endpoint (deterministic, no LLM). */
 type VocabCheckResult = {
   field: string;
   vocabulary: string[];
@@ -656,6 +657,9 @@ function stagesFromConfig(c: RunConfig, mapping?: MappingState): DataRunStage[] 
         use_field_mapping: c.useFieldMapping,
         ...(c.useFieldMapping && mapping && mapping.text.trim() ? { mapping: mappingToShape(mapping) } : {}),
         source_id: c.sourceId || undefined,
+        // The annotate stage reads target_component from its own config for the
+        // prompt frontmatter (dataruns.rs) — without this key it is always null.
+        target_component: c.targetComponent || undefined,
         // Multi-label: the annotator assigns every applicable label
         // ({"labels": [...]}) instead of exactly one.
         multi_label: isMultiLabel(c),
@@ -664,13 +668,12 @@ function stagesFromConfig(c: RunConfig, mapping?: MappingState): DataRunStage[] 
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean),
-        // Prompt + Beispiele aus der Label-Strategie (Karte 4) — fließt in
-        // die Annotate-Instruction ein, damit konkrete Beispiele Stage 4
-        // tatsächlich erreichen.
+        // Prompt + examples from the label strategy (card 4) — flows into
+        // the annotate instruction so concrete examples actually reach stage 4.
         label_analysis_prompt: c.labelPrompt || undefined,
         use_file_analysis: c.useFileAnalysis,
         file_analysis: c.fileAnalysis || undefined,
-        // Deterministischen Vokabular-Check als Wahl lassen (Standard: an).
+        // Leave the deterministic vocabulary check optional (default: on).
         strict_labels: c.strictLabels,
         kinds: c.exampleTypes,
         limit: c.aiLimit,
@@ -768,7 +771,7 @@ function ArchDropdown({ value, options, onChange }: {
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
-  // Hover-Karte zur Seite kippen, wenn rechts der Viewport-Lauf nicht reicht.
+  // Tilt the hover card sideways when there is not enough viewport space on the right.
   const [cardLeft, setCardLeft] = useState(false);
 
   useEffect(() => {
@@ -977,9 +980,9 @@ export default function DataRuns() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cfg.sourceId, loadMapping, detail?.id]);
 
-  // Prompt Library (Data → Prompt Library, scope=user): Select-Liste in der
-  // Label-Analyse. Leichtes Polling, damit Änderungen auf der Library-Seite
-  // hier ankommen, ohne einen zweiten Event-Mechanismus.
+  // Prompt library (Data → Prompt Library, scope=user): select list in the
+  // label analysis. Light polling so changes on the library page arrive
+  // here without a second event mechanism.
   useEffect(() => {
     let active = true;
     const load = () =>
@@ -1003,13 +1006,14 @@ export default function DataRuns() {
   const [mapEvidence, setMapEvidence] = useState<Record<string, unknown> | null>(null);
   const [labelFieldGuessed, setLabelFieldGuessed] = useState(false);
   const [mapLlmBusy, setMapLlmBusy] = useState(false);
-  // 4.1 prompt preview (mirrors 4.2): rendered live via the preview endpoint,
-  // edits become overrides sent with "Suggest mapping (LLM)".
-  const [mapPromptPreview, setMapPromptPreview] = useState<{ system: string; user: string } | null>(null);
-  const [mapPromptOverride, setMapPromptOverride] = useState<{ system: string; user: string } | null>(null);
-  const [mapPreviewOpen, setMapPreviewOpen] = useState(false);
-  const [mapPreviewLoading, setMapPreviewLoading] = useState(false);
   const [mapInstruction, setMapInstruction] = useState("");
+  // 4.1 prompt preview: shared hook (same pattern as 4.2) — rendered live via
+  // the preview endpoint, edits become overrides sent with the LLM call.
+  const mapPreview = usePromptPreview({
+    endpoint: cfg.sourceId ? `/api/imports/${cfg.sourceId}/suggest-mapping-llm/preview` : null,
+    buildBody: () => ({ instruction: mapInstruction }),
+    deps: [mapInstruction],
+  });
   const [suggestedFields, setSuggestedFields] = useState<Set<string>>(new Set());
   const [suggestBusy, setSuggestBusy] = useState(false);
 
@@ -1052,7 +1056,7 @@ export default function DataRuns() {
         body: JSON.stringify({
           provider_id: cfg.providerId,
           instruction: mapInstruction,
-          ...(mapPromptOverride ? { system: mapPromptOverride.system, user: mapPromptOverride.user } : {}),
+          ...(mapPreview.override ? { system: mapPreview.override.system, user: mapPreview.override.user } : {}),
         }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1079,32 +1083,6 @@ export default function DataRuns() {
       setMapLlmBusy(false);
     }
   };
-
-  // 4.1 prompt preview: renders the exact suggest-mapping-llm prompt via the
-  // preview endpoint WITHOUT calling the model; edits become overrides.
-  useEffect(() => {
-    if (!mapPreviewOpen || !cfg.sourceId) {
-      setMapPreviewLoading(false);
-      return;
-    }
-    const t = window.setTimeout(() => {
-      setMapPreviewLoading(true);
-      fetch(`/api/imports/${cfg.sourceId}/suggest-mapping-llm/preview`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ instruction: mapInstruction }),
-      })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((d: { system?: string; user?: string } | null) => {
-          if (d && typeof d.system === "string") {
-            setMapPromptPreview({ system: d.system, user: typeof d.user === "string" ? d.user : "" });
-          }
-          setMapPreviewLoading(false);
-        })
-        .catch(() => setMapPreviewLoading(false));
-    }, 600);
-    return () => window.clearTimeout(t);
-  }, [mapPreviewOpen, cfg.sourceId, mapInstruction]);
 
   // M6: optional whole-file LLM analysis for the Pre-Processing card.
   const [fileAnalysis, setFileAnalysis] = useState<{ summary: string; chunks: number } | null>(null);
@@ -1175,7 +1153,7 @@ export default function DataRuns() {
   // imported dataset — aiLabels stays empty), manual (user types labels) or
   // LLM-assisted (proposals from the source sample, user accepts/eits).
   const [labelMode, setLabelMode] = useState<"deterministisch" | "manuell" | "llm">("deterministisch");
-  // User-Prompts aus der Bibliothek (Data → Prompt Library, scope=user).
+  // User prompts from the library (Data → Prompt Library, scope=user).
   const [userPrompts, setUserPrompts] = useState<Array<{ id: string; name: string; content: string }>>([]);
   const [labelProposals, setLabelProposals] = useState<Array<{ label: string; description?: string }>>([]);
   const [rawProposal, setRawProposal] = useState("");
@@ -1373,13 +1351,6 @@ export default function DataRuns() {
     loadRunArtifacts();
   };
 
-  // Live prompt preview (4.2): renders the exact suggest-labels prompt via the
-  // preview endpoint WITHOUT calling the model; edits become overrides.
-  const [promptPreview, setPromptPreview] = useState<{ system: string; user: string } | null>(null);
-  const [promptOverride, setPromptOverride] = useState<{ system: string; user: string } | null>(null);
-  const [previewOpen, setPreviewOpen] = useState(false);
-  const [previewLoading, setPreviewLoading] = useState(false);
-
   // One body builder for the real call AND the live preview — they can never
   // drift apart. useFieldMappingInLabels (4.2 checkbox) gates the 4.1 roles.
   const suggestBody = () => ({
@@ -1396,38 +1367,21 @@ export default function DataRuns() {
       reference_fields: cfg.useFieldMapping && cfg.useFieldMappingInLabels
         ? mapping.referenceFields.split(",").map((s) => s.trim()).filter(Boolean)
         : [],
-      // Effektiver Modus: single_label, wenn das Ziel nicht textcat ist —
-      // nur so versteht das LLM denselben Zustand wie der Annotator.
+      // Effective mode: single_label when the target is not textcat — only
+      // this way the LLM understands the same state as the annotator.
       target_mode: isMultiLabel(cfg) ? "multi_label" : "single_label",
       example_types: cfg.exampleTypes,
     },
   });
 
-  useEffect(() => {
-    if (!previewOpen || !cfg.sourceId || labelMode !== "llm") {
-      setPreviewLoading(false);
-      return;
-    }
-    const t = window.setTimeout(() => {
-      setPreviewLoading(true);
-      fetch(`/api/imports/${cfg.sourceId}/suggest-labels/preview`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(suggestBody()),
-      })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((d: { system?: string; user?: string } | null) => {
-          if (d && typeof d.system === "string") {
-            setPromptPreview({ system: d.system, user: typeof d.user === "string" ? d.user : "" });
-          }
-          setPreviewLoading(false);
-        })
-        .catch(() => setPreviewLoading(false));
-    }, 600);
-    return () => window.clearTimeout(t);
-    // suggestBody closes over the listed config values; re-render on each change.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [previewOpen, cfg.sourceId, cfg.providerId, cfg.labelPrompt, cfg.targetComponent, cfg.targetMode, cfg.exampleTypes, cfg.useFieldMappingInLabels, cfg.useFieldMapping, cfg.useFileAnalysis, cfg.fileAnalysis, mapping.text, mapping.label, mapping.referenceFields, labelMode, runId]);
+  // Live prompt preview (4.2): shared hook — renders the exact suggest-labels
+  // prompt via the preview endpoint WITHOUT calling the model; edits become
+  // overrides sent with the real call.
+  const labelPreview = usePromptPreview({
+    endpoint: cfg.sourceId && labelMode === "llm" ? `/api/imports/${cfg.sourceId}/suggest-labels/preview` : null,
+    buildBody: suggestBody,
+    deps: [cfg.sourceId, cfg.providerId, cfg.labelPrompt, cfg.targetComponent, cfg.targetMode, cfg.exampleTypes, cfg.useFieldMappingInLabels, cfg.useFieldMapping, cfg.useFileAnalysis, cfg.fileAnalysis, mapping.text, mapping.label, mapping.referenceFields, labelMode, runId],
+  });
 
   const fetchLabelProposals = async () => {
     if (!cfg.sourceId || !cfg.providerId) return;
@@ -1439,8 +1393,8 @@ export default function DataRuns() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           ...suggestBody(),
-          ...(promptOverride
-            ? { system_override: promptOverride.system, user_override: promptOverride.user }
+          ...(labelPreview.override
+            ? { system_override: labelPreview.override.system, user_override: labelPreview.override.user }
             : {}),
         }),
       });
@@ -1469,7 +1423,7 @@ export default function DataRuns() {
         assistantText: typeof data.raw === "string" ? data.raw : JSON.stringify(data.labels ?? []),
       }));
       setActionNote(`Label suggestions loaded (${data.labels?.length ?? 0} proposal(s), ${data.sampled_rows ?? 0} sample rows)`);
-      // Auto-Check: Suggestions sofort gegen das Quell-Vokabular stellen.
+      // Auto-check: validate suggestions against the source vocabulary immediately.
       void runVocabCheck((Array.isArray(data.labels) ? data.labels : []).map((p: { label: string }) => p.label));
     } catch (e) {
       setError(`Label suggestions failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -1483,7 +1437,7 @@ export default function DataRuns() {
     if (accepted.length) updateAndPersist("aiLabels", accepted.join(", "));
   };
 
-  /** Deterministischer Check: Suggestions gegen das Vokabular der Quelle. */
+  /** Deterministic check: suggestions against the source vocabulary. */
   const runVocabCheck = async (labels: string[]) => {
     if (!cfg.sourceId || vocabBusy) return;
     setVocabBusy(true);
@@ -1510,7 +1464,7 @@ export default function DataRuns() {
     }
   };
 
-  /** Übernimmt die angekreuzten Diff-Aktionen ins Label-Feld UND in die sichtbare Vorschlagsliste. */
+  /** Applies the checked diff actions to the label field AND to the visible proposal list. */
   const applyVocabActions = async () => {
     if (!vocabApply || !vocabCheck) return;
     const current = cfg.aiLabels.split(",").map((s) => s.trim()).filter(Boolean);
@@ -3466,23 +3420,32 @@ export default function DataRuns() {
                     Save as source default
                   </button>
                 </div>
-                <details
-                  style={{ marginTop: 8 }}
-                  onToggle={(e) => setMapPreviewOpen(e.currentTarget.open)}
+                <PromptPreviewDetails
+                  open={mapPreview.open}
+                  onOpenChange={mapPreview.setOpen}
+                  description="Rendered from the current source (schema evidence + content excerpt) via the preview endpoint — no model call. Edits are sent as overrides with &quot;Suggest mapping (LLM)&quot;."
+                  warning={!cfg.sourceId ? "Select a source in card 1 to render the preview." : null}
+                  loading={mapPreview.loading}
+                  hasPreview={mapPreview.preview !== null}
+                  systemValue={mapPreview.override?.system ?? mapPreview.preview?.system ?? ""}
+                  userValue={mapPreview.override?.user ?? mapPreview.preview?.user ?? ""}
+                  onSystemChange={(v) =>
+                    mapPreview.setOverride((prev) => ({
+                      system: v,
+                      user: prev?.user ?? mapPreview.preview?.user ?? "",
+                    }))
+                  }
+                  onUserChange={(v) =>
+                    mapPreview.setOverride((prev) => ({
+                      system: prev?.system ?? mapPreview.preview?.system ?? "",
+                      user: v,
+                    }))
+                  }
+                  readOnly={!cfg.sourceId}
+                  onReset={mapPreview.reset}
+                  resetLabel="Reset to rendered prompt"
+                  overrideActive={mapPreview.override !== null}
                 >
-                  <summary style={{ cursor: "pointer", fontSize: 12 }}>
-                    <b>Prompt preview</b> — live rendered, editable before the call
-                  </summary>
-                  <p className="stat-label" style={{ marginTop: 2 }}>
-                    Rendered from the current source (schema evidence + content excerpt) via
-                    the preview endpoint — no model call. Edits are sent as overrides with
-                    &quot;Suggest mapping (LLM)&quot;.
-                  </p>
-                  {!cfg.sourceId && (
-                    <p className="stat-label" style={{ color: "var(--color-warning)" }}>
-                      Select a source in card 1 to render the preview.
-                    </p>
-                  )}
                   <label style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 6 }}>
                     <span className="stat-label" style={{ margin: 0 }}>Additional instruction</span>
                     <input
@@ -3493,47 +3456,7 @@ export default function DataRuns() {
                       onChange={(e) => setMapInstruction(e.target.value)}
                     />
                   </label>
-                  {mapPreviewLoading && !mapPromptPreview && (
-                    <p className="stat-label" style={{ marginTop: 6 }}>Rendering preview…</p>
-                  )}
-                  <p className="panel-title" style={{ marginTop: 6 }}>System prompt</p>
-                  <CodeEditor
-                    value={mapPromptOverride?.system ?? mapPromptPreview?.system ?? ""}
-                    onChange={(v) =>
-                      setMapPromptOverride((prev) => ({
-                        system: v,
-                        user: prev?.user ?? mapPromptPreview?.user ?? "",
-                      }))
-                    }
-                    rows={8}
-                    minHeight={120}
-                    readOnly={!cfg.sourceId}
-                  />
-                  <p className="panel-title" style={{ marginTop: 6 }}>User prompt</p>
-                  <CodeEditor
-                    value={mapPromptOverride?.user ?? mapPromptPreview?.user ?? ""}
-                    onChange={(v) =>
-                      setMapPromptOverride((prev) => ({
-                        system: prev?.system ?? mapPromptPreview?.system ?? "",
-                        user: v,
-                      }))
-                    }
-                    rows={10}
-                    minHeight={160}
-                    readOnly={!cfg.sourceId}
-                  />
-                  <div className="field-row" style={{ gap: 8, marginTop: 6, alignItems: "center" }}>
-                    <button
-                      className="button button-ghost"
-                      onClick={() => {
-                        setMapPromptOverride(null);
-                        setMapPromptPreview(null);
-                      }}
-                    >
-                      Reset to rendered prompt
-                    </button>
-                  </div>
-                </details>
+                </PromptPreviewDetails>
                 {mappingNote && <p className="stat-label" style={{ marginTop: 4 }}>{mappingNote}</p>}
                 {mapEvidence && (
                   <details style={{ marginTop: 4 }}>
@@ -3614,69 +3537,32 @@ export default function DataRuns() {
                     </div>
                   )}
                   {labelMode === "llm" && (
-                    <details
-                      style={{ marginTop: 8 }}
-                      onToggle={(e) => setPreviewOpen(e.currentTarget.open)}
-                    >
-                      <summary style={{ cursor: "pointer", fontSize: 12 }}>
-                        <b>Prompt preview</b> — live rendered, editable before the call
-                      </summary>
-                      <p className="stat-label" style={{ marginTop: 2 }}>
-                        Rendered from the current settings (source, mapping checkbox, user
-                        prompt) via the preview endpoint — no model call. Edits are sent as
-                        overrides with &quot;Get label suggestions&quot;.
-                      </p>
-                      {!cfg.sourceId && (
-                        <p className="stat-label" style={{ color: "var(--color-warning)" }}>
-                          Select a source in card 1 to render the preview.
-                        </p>
-                      )}
-                      {previewLoading && !promptPreview && (
-                        <p className="stat-label" style={{ marginTop: 6 }}>Rendering preview…</p>
-                      )}
-                      <p className="panel-title" style={{ marginTop: 6 }}>System prompt</p>
-                      <CodeEditor
-                        value={promptOverride?.system ?? promptPreview?.system ?? ""}
-                        onChange={(v) =>
-                          setPromptOverride((prev) => ({
-                            system: v,
-                            user: prev?.user ?? promptPreview?.user ?? "",
-                          }))
-                        }
-                        rows={10}
-                        minHeight={160}
-                        readOnly={!cfg.sourceId}
-                      />
-                      <p className="panel-title" style={{ marginTop: 6 }}>User prompt</p>
-                      <CodeEditor
-                        value={promptOverride?.user ?? promptPreview?.user ?? ""}
-                        onChange={(v) =>
-                          setPromptOverride((prev) => ({
-                            system: prev?.system ?? promptPreview?.system ?? "",
-                            user: v,
-                          }))
-                        }
-                        rows={10}
-                        minHeight={160}
-                        readOnly={!cfg.sourceId}
-                      />
-                      <div className="field-row" style={{ gap: 8, marginTop: 6, alignItems: "center" }}>
-                        <button
-                          className="button button-ghost"
-                          onClick={() => {
-                            setPromptOverride(null);
-                            setPromptPreview(null);
-                          }}
-                        >
-                          Reset to generated
-                        </button>
-                        {promptOverride && (
-                          <span className="stat-label" style={{ color: "var(--color-warning)" }}>
-                            Edited — these overrides will be used for the next call.
-                          </span>
-                        )}
-                      </div>
-                    </details>
+                    <PromptPreviewDetails
+                      open={labelPreview.open}
+                      onOpenChange={labelPreview.setOpen}
+                      description="Rendered from the current settings (source, mapping checkbox, user prompt) via the preview endpoint — no model call. Edits are sent as overrides with &quot;Get label suggestions&quot;."
+                      warning={!cfg.sourceId ? "Select a source in card 1 to render the preview." : null}
+                      loading={labelPreview.loading}
+                      hasPreview={labelPreview.preview !== null}
+                      systemValue={labelPreview.override?.system ?? labelPreview.preview?.system ?? ""}
+                      userValue={labelPreview.override?.user ?? labelPreview.preview?.user ?? ""}
+                      onSystemChange={(v) =>
+                        labelPreview.setOverride((prev) => ({
+                          system: v,
+                          user: prev?.user ?? labelPreview.preview?.user ?? "",
+                        }))
+                      }
+                      onUserChange={(v) =>
+                        labelPreview.setOverride((prev) => ({
+                          system: prev?.system ?? labelPreview.preview?.system ?? "",
+                          user: v,
+                        }))
+                      }
+                      readOnly={!cfg.sourceId}
+                      onReset={labelPreview.reset}
+                      resetLabel="Reset to generated"
+                      overrideActive={labelPreview.override !== null}
+                    />
                   )}
                   {labelMode === "deterministisch" && (
                     <span className="stat-label">
@@ -4283,7 +4169,7 @@ export default function DataRuns() {
               )}
               {detail.dataset_id && (
                 <>
-                <h4 className="panel-title"><span className="panel-subnr">6.2</span>SpaCy training files (generated on request)</h4>
+                <h4 className="panel-title" style={{ display: "inline" }}><span className="panel-subnr">6.2</span>SpaCy training files (generated on request)</h4>
                 {panelBadges("6.2")}
                 <div className="config-panel" id="panel-6-2">
                 <table className="table" style={{ marginBottom: 0 }}>
@@ -4337,7 +4223,7 @@ export default function DataRuns() {
                 if (heads.length === 0) return null;
                 return (
                   <>
-                  <h4 className="panel-title"><span className="panel-subnr">6.3</span>Export artifacts (JSONL)</h4>
+                  <h4 className="panel-title" style={{ display: "inline" }}><span className="panel-subnr">6.3</span>Export artifacts (JSONL)</h4>
                   {panelBadges("6.3")}
                   <div className="config-panel" id="panel-6-3">
                   <table className="table" style={{ marginBottom: 0 }}>

@@ -1949,8 +1949,8 @@ fn collect_label_candidates(root: &Value, counts: &mut std::collections::HashMap
             for (k, v) in map {
                 if let Some(s) = v.as_str() {
                     let s = s.trim();
-                    // URIs (ontologische IRIs, Links) sind nie Label-Werte —
-                    // sie würden jedes echte Label-Feld als Kandidat schlagen.
+                    // URIs (ontological IRIs, links) are never label values —
+                    // they would outcompete every real label field as a candidate.
                     if !s.is_empty() && s.len() <= 48 && !s.starts_with("http://") && !s.starts_with("https://") {
                         counts.entry(k.clone()).or_default().insert(s.to_string());
                     }
