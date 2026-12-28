@@ -2223,6 +2223,15 @@ export default function DataRuns() {
   const warnH = (reason: string): StageHealth => ({ level: "warn", reason });
   const neutralH = (reason: string): StageHealth => ({ level: "neutral", reason });
   const [hideOptional, setHideOptional] = useState(false);
+  // Collapse/Expand per card in the Stages list: set of collapsed card numbers.
+  const [collapsedCards, setCollapsedCards] = useState<Set<string>>(new Set());
+  const toggleCard = (nr: string) =>
+    setCollapsedCards((prev) => {
+      const next = new Set(prev);
+      if (next.has(nr)) next.delete(nr);
+      else next.add(nr);
+      return next;
+    });
   const stageRows: Array<{
     nr: string;
     title: string;
@@ -2626,6 +2635,7 @@ export default function DataRuns() {
                   </label>
                   {stageRows
                     .filter((row) => !hideOptional || row.mandatory)
+                    .filter((row) => !row.sub || !collapsedCards.has(row.nr.split(".")[0]))
                     .map((row) => (
                       <div
                         key={row.nr}
@@ -2638,6 +2648,21 @@ export default function DataRuns() {
                           if (e.key === "Enter" || e.key === " ") scrollToStage(row.nr, row.sub);
                         }}
                       >
+                        {row.sub ? (
+                          <span className="stage-chevron-spacer" aria-hidden="true" />
+                        ) : (
+                          <button
+                            type="button"
+                            className={`stage-chevron${collapsedCards.has(row.nr) ? "" : " open"}`}
+                            aria-expanded={!collapsedCards.has(row.nr)}
+                            aria-label={`${collapsedCards.has(row.nr) ? "Expand" : "Collapse"} steps of ${row.nr} ${row.title}`}
+                            title={collapsedCards.has(row.nr) ? "Expand steps" : "Collapse steps"}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleCard(row.nr);
+                            }}
+                          />
+                        )}
                         {healthDot(row.health)}
                         <span className="po-title">
                           <b>{row.nr}</b> {row.title}

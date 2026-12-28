@@ -1590,3 +1590,34 @@ h4.panel-title { margin: 12px 0 6px; }
 .pipeline-overview-row { cursor: pointer; border-radius: var(--radius-sm); padding: 2px 4px; }
 .pipeline-overview-row:hover { background: var(--color-surface-hover); }
 .pipeline-overview-row:focus-visible { outline: 2px solid var(--color-accent); }
+
+
+/* Cards: more vertical rhythm between section cards (runs page). */
+.runs-page.page-stack > * + * { margin-top: var(--space-6); }
+
+/* Collapse/Expand chevron for card rows in the Stages list (CSS triangle). */
+.stage-chevron {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  background: none;
+  border: none;
+  cursor: pointer;
+  position: relative;
+}
+.stage-chevron::before {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 4px;
+  width: 0;
+  height: 0;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  border-left: 6px solid var(--color-text-muted);
+  transition: transform 120ms ease;
+}
+.stage-chevron.open::before { transform: rotate(90deg); }
+.stage-chevron:hover::before { border-left-color: var(--color-accent); }
+.stage-chevron-spacer { flex: 0 0 auto; width: 14px; }
