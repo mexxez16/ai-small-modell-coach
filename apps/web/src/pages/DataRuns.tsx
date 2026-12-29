@@ -21,6 +21,7 @@ import { itemStatusBadge, shortDate, statusBadge } from "../format";
 function ReviewCurationBlock({
   runItems,
   hasDataset,
+  pendingNote,
   onDecide,
   onEditLabel,
 }: {
@@ -30,6 +31,8 @@ function ReviewCurationBlock({
     label: string; status: string; source: string;
   }>;
   hasDataset: boolean;
+  /** Guidance when generated examples exist but are not imported yet. */
+  pendingNote?: string | null;
   onDecide: (itemId: string, action: "approved" | "rejected") => Promise<void>;
   onEditLabel: (itemId: string, label: string) => Promise<void>;
 }) {
@@ -41,7 +44,7 @@ function ReviewCurationBlock({
   if (!hasDataset) {
     return (
       <div className="empty-state">
-        Curation appears here once the pipeline has run.
+        {pendingNote ?? "Curation appears here once the pipeline has run."}
       </div>
     );
   }
@@ -55,6 +58,9 @@ function ReviewCurationBlock({
 
   return (
     <div>
+      {raw.length === 0 && pendingNote && (
+        <p className="stat-label" style={{ marginBottom: 6 }}>{pendingNote}</p>
+      )}
       <div className="curation-toolbar">
         <span className="stat-label">
           To review: {raw.length} of {runItems.length} items (raw)
@@ -443,6 +449,47 @@ const EXAMPLE_TYPES = [
   { key: "pair", label: "Triplets / pairs (subj—pred—obj)" },
 ];
 
+/** Count the examples in a generated-examples document (0 when unparseable). */
+function countGenExExamples(doc: string): number {
+  try {
+    const d = JSON.parse(doc) as { examples?: unknown };
+    return Array.isArray(d.examples) ? d.examples.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Document after a generate-examples call: a single-type regeneration
+ * replaces that type's examples in the existing document (dedupe by text),
+ * a full call replaces the whole document. One implementation — the editor,
+ * the auto-save and Save & execute all read cfg.generatedExamples. */
+function mergeGenExDocument(
+  prevDoc: string,
+  data: { raw?: unknown; examples?: unknown },
+  types: string[],
+): string {
+  if (types.length === 1 && prevDoc.trim()) {
+    try {
+      const doc = JSON.parse(prevDoc) as { examples?: unknown[] };
+      const arr = Array.isArray(doc.examples) ? doc.examples : [];
+      const kept = arr.filter((e) => (e as { type?: string }).type !== types[0]);
+      const seen = new Set(kept.map((e) => (e as { text?: string }).text ?? ""));
+      const fresh = Array.isArray(data.examples) ? (data.examples as unknown[]) : [];
+      for (const e of fresh) {
+        const key = (e as { text?: string }).text ?? "";
+        if (!seen.has(key)) {
+          kept.push(e);
+          seen.add(key);
+        }
+      }
+      return JSON.stringify({ examples: kept }, null, 2);
+    } catch {
+      /* fall through to full replace */
+    }
+  }
+  return typeof data.raw === "string" ? data.raw : "";
+}
+
 /**
  * Heuristic scores per spaCy textcat architecture (0-10), from the spaCy
  * architecture docs and community benchmarks — not measured here. Used by
@@ -564,6 +611,8 @@ const DEFAULT_CONFIG: RunConfig = {
   generatedExamples: "",
   fileAnalysis: "",
   useFileAnalysis: false,
+  // Keep in sync with examples.default_per_label in data/config/pipeline.json
+  // (backend fallback for API-direct calls; the UI always sends this value).
   examplesPerLabel: 8,
   useFieldMappingInLabels: true,
   useFieldMapping: true,
@@ -1253,7 +1302,16 @@ export default function DataRuns() {
   const [rawProposal, setRawProposal] = useState("");
   const [renderedSystem, setRenderedSystem] = useState("");
   const [selfConsistency, setSelfConsistency] = useState(false);
-  const [genEx, setGenEx] = useState<{ raw: string; count: number; system?: string; truncated?: boolean; perType?: Record<string, number> } | null>(null);
+  // Ephemeral metadata of the last generate-examples call. The example
+  // DOCUMENT itself lives in cfg.generatedExamples (single source of truth:
+  // persisted, run-scoped, survives reloads) — genEx only carries what the
+  // call returned beyond the document (system prompts, raw outputs, stats).
+  const [genEx, setGenEx] = useState<{ count: number; system?: string; truncated?: boolean; perType?: Record<string, number>; rawCalls?: string } | null>(null);
+  // Call metadata is per-run — drop it when switching runs (the document
+  // itself follows cfg, which reloads per run).
+  useEffect(() => {
+    setGenEx(null);
+  }, [runId]);
   const [genExMode, setGenExMode] = useState<"extract" | "generate">("extract");
   const [genExBusy, setGenExBusy] = useState(false);
   // One caller for the full run AND for regenerating a single example type:
@@ -1286,46 +1344,21 @@ export default function DataRuns() {
           ? Object.fromEntries(Object.entries(data.per_type).map(([k, v]) => [k, Number(v)]))
           : {};
       if (data.truncated) setError("Some LLM output was truncated — complete examples were salvaged from it; please check the raw data below.");
-      setGenEx((prev) => {
-        const fallback = { raw: '{"examples": []}', count: 0, perType: {} as Record<string, number>, system: "", truncated: false };
-        const base = prev ?? fallback;
-        if (types.length === 1 && prev) {
-          try {
-            const doc = JSON.parse(base.raw);
-            const arr: unknown[] = Array.isArray(doc.examples) ? doc.examples : [];
-            const kept = arr.filter((e) => (e as { type?: string }).type !== types[0]);
-            const seen = new Set(kept.map((e) => (e as { text?: string }).text ?? ""));
-            const fresh: unknown[] = Array.isArray(data.examples) ? data.examples : [];
-            for (const e of fresh) {
-              const key = (e as { text?: string }).text ?? "";
-              if (!seen.has(key)) {
-                kept.push(e);
-                seen.add(key);
-              }
-            }
-            return {
-              ...base,
-              raw: JSON.stringify({ examples: kept }, null, 2),
-              count: kept.length,
-              perType: { ...base.perType, ...pt },
-              system: typeof data.system === "string" ? data.system : base.system,
-              truncated: Boolean(data.truncated) || Boolean(base.truncated),
-            };
-          } catch {
-            /* fall through to full replace */
-          }
-        }
-        return {
-          raw: typeof data.raw === "string" ? data.raw : "",
-          count: data.count ?? 0,
-          perType: pt,
-          system: typeof data.system === "string" ? data.system : "",
-          truncated: Boolean(data.truncated),
-        };
+      // The document has ONE home — cfg.generatedExamples (persisted via
+      // updateAndPersist, run-scoped, survives reloads). Auto-save here so
+      // Save & execute always imports the current document (F1/F2).
+      const nextDoc = mergeGenExDocument(cfg.generatedExamples, data, types);
+      updateAndPersist("generatedExamples", nextDoc);
+      setGenEx({
+        count: countGenExExamples(nextDoc),
+        perType: types.length === 1 && genEx ? { ...genEx.perType, ...pt } : pt,
+        system: typeof data.system === "string" ? data.system : "",
+        truncated: Boolean(data.truncated) || Boolean(genEx?.truncated),
+        rawCalls: typeof data.raw_calls === "string" ? data.raw_calls : "",
       });
       const ptStr = Object.entries(pt).map(([k, v]) => `${k}:${v}`).join(" ");
       const total = Object.values(pt).reduce((a, b) => a + b, 0);
-      setActionNote(`Examples ${genExMode === "extract" ? "extracted" : "generated"}${types.length === 1 ? ` (type ${types[0]} only)` : ""}: ${total}${ptStr ? ` (${ptStr})` : ""}${Number(data.chunks) > 1 ? ` · ${data.chunks}${data.chunk_sampled ? ` of ${data.chunks_total}` : ""} chunks` : ""}`);
+      setActionNote(`Examples ${genExMode === "extract" ? "extracted" : "generated"}${types.length === 1 ? ` (type ${types[0]} only)` : ""}: ${total}${ptStr ? ` (${ptStr})` : ""}${Number(data.chunks) > 1 ? ` · ${data.chunks}${data.chunk_sampled ? ` of ${data.chunks_total}` : ""} chunks` : ""} — saved automatically; run Save & execute to import them as reviewable items.`);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1881,7 +1914,7 @@ export default function DataRuns() {
     fetch(`/api/datasets/${detail.dataset_id}/items`)
       .then((r) => r.json())
       .then((rows: Array<{ id: string; text?: string; subject?: string; predicate?: string; object?: string; label: string; status: string; source: string }>) => setRunItems(rows))
-      .catch(() => {});
+      .catch((e) => setError(`Loading the dataset items failed: ${e instanceof Error ? e.message : String(e)}`));
   }, [detail?.dataset_id, detail?.updated_at, detail?.status]);
 
   // Installed spaCy (via /api/assistant/spacy-status) plus the min-version
@@ -2262,6 +2295,9 @@ export default function DataRuns() {
     if (!detail) return;
     setBusy(true);
     try {
+      if (cfg.generatedExamples.trim()) {
+        setActionNote(`${countGenExExamples(cfg.generatedExamples)} generated examples will be imported as reviewable items (one per label, status raw) by the curation stage.`);
+      }
       await api.updateDataRun(detail.id, { stages: stagesFromConfig(cfg, mapping) });
       await executeRun(detail.id);
     } finally {
@@ -3361,7 +3397,7 @@ export default function DataRuns() {
                           {genEx.perType[t.key]}
                         </span>
                       )}
-                      {genEx && cfg.sourceId && cfg.providerId && (
+                      {(genEx || cfg.generatedExamples.trim()) && cfg.sourceId && cfg.providerId && (
                         <button
                           className="button button-ghost"
                           style={{ padding: "0 6px", fontSize: 12 }}
@@ -4319,18 +4355,6 @@ export default function DataRuns() {
         >
           {genExBusy ? "LLM running…" : "Generate examples (LLM)"}
         </button>
-        {genEx && (
-          <button
-            className="button button-ghost"
-            onClick={() => {
-              updateAndPersist("generatedExamples", genEx.raw);
-              setActionNote(`Saved ${genEx.count} raw examples to the curation stage config — imported as reviewable items (one per label, status raw) on the next pipeline run (Save & execute).`);
-            }}
-            title="Saves the raw data into the run config (curation stage)"
-          >
-            Save to run config
-          </button>
-        )}
       </div>
       <div style={{ marginTop: 8 }}>
         <PromptPreviewDetails
@@ -4351,20 +4375,51 @@ export default function DataRuns() {
           overrideActive={false}
         />
       </div>
-      {genEx && (
-        <div style={{ marginTop: 8 }}>
-          <p className="stat-label" style={{ marginTop: 10, marginBottom: 4 }}>
-            <b>Raw response</b> ({genEx.count} examples, editable){genEx.truncated ? " — WARNING: output truncated" : ""}
+      {(genEx || cfg.generatedExamples.trim()) && (
+        <div className="prompt-subcard" style={{ marginTop: 8 }}>
+          <p className="panel-title prompt-subcard-title" style={{ margin: 0 }}>
+            Generated examples ({countGenExExamples(cfg.generatedExamples)} examples, editable)
+            {genEx?.truncated && (
+              <span className="stat-label" style={{ color: "var(--color-warning)" }}> — WARNING: output truncated</span>
+            )}
           </p>
-          <CodeEditor value={genEx.raw} onChange={(v) => setGenEx((p) => (p ? { ...p, raw: v } : p))} rows={10} minHeight={160} />
-          {genEx.system && (
-            <details className="prompt-subcard" style={{ marginTop: 8 }}>
-              <summary>
-                <b className="panel-title prompt-subcard-title">Rendered prompt (system, as sent)</b>
+          <p className="stat-label" style={{ marginTop: 4, marginBottom: 6 }}>
+            The merged, deduplicated example document produced by the LLM calls. Edit it here — changes
+            save automatically and are imported as reviewable items (one per label, status raw) on the
+            next Save &amp; execute. This is the document the curation stage imports.
+          </p>
+          <CodeEditor
+            value={cfg.generatedExamples}
+            onChange={(v) => {
+              updateAndPersist("generatedExamples", v);
+              setGenEx((p) => (p ? { ...p, count: countGenExExamples(v) } : { count: countGenExExamples(v), perType: {} }));
+            }}
+            rows={10}
+            minHeight={160}
+          />
+          {genEx?.system && (
+            <details style={{ marginTop: 10 }}>
+              <summary style={{ cursor: "pointer", fontSize: 12 }}>
+                <b>Rendered prompt (system, as sent)</b>
               </summary>
-              <div className="prompt-subcard-body">
-                <CodeEditor value={genEx.system} onChange={() => {}} rows={14} minHeight={200} readOnly={true} />
-              </div>
+              <p className="stat-label" style={{ marginTop: 4, marginBottom: 4 }}>
+                The exact system prompts the last generation sent (one per example type × chunk, incl.
+                retries) — for transparency and debugging. The Prompt Preview above shows what the NEXT
+                call will send.
+              </p>
+              <CodeEditor value={genEx.system} onChange={() => {}} rows={14} minHeight={200} readOnly={true} />
+            </details>
+          )}
+          {genEx?.rawCalls && (
+            <details style={{ marginTop: 8 }}>
+              <summary style={{ cursor: "pointer", fontSize: 12 }}>
+                <b>Raw LLM outputs (per call, unedited)</b>
+              </summary>
+              <p className="stat-label" style={{ marginTop: 4, marginBottom: 4 }}>
+                The unedited model outputs behind the merged document above — useful when a call
+                returned malformed JSON or was truncated.
+              </p>
+              <CodeEditor value={genEx.rawCalls} onChange={() => {}} rows={10} minHeight={160} readOnly={true} />
             </details>
           )}
         </div>
@@ -4373,6 +4428,7 @@ export default function DataRuns() {
     <ReviewCurationBlock
       runItems={runItems}
       hasDataset={Boolean(detail?.dataset_id)}
+      pendingNote={cfg.generatedExamples.trim() ? `${countGenExExamples(cfg.generatedExamples)} generated examples are saved — run Save & execute to import them as reviewable items (one per label, status raw).` : null}
       onDecide={(id, action) => setItemStatus(id, action)}
       onEditLabel={async (id, label) => {
         const item = runItems.find((i) => i.id === id);

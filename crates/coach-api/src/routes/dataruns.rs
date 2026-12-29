@@ -1027,6 +1027,8 @@ fn stage_chunk(
 ///   a `relation` object {subject,predicate,object} becomes triple fields.
 /// - Re-runs never duplicate: dedupe on (text, label) against the items
 ///   already in the dataset.
+/// - Reconcile: raw leftovers of earlier imports whose text is gone from
+///   the new document are deleted (user-decided items are never touched).
 fn stage_curation(
     state: &crate::state::AppState,
     config: &Value,
@@ -1058,15 +1060,62 @@ fn stage_curation(
         .trim()
         .to_string();
 
-    // Existing (text, label) pairs — re-running the pipeline must not duplicate.
+    // Text key of one example entry — shared by the reconcile pass and the
+    // import loop so both agree on what "the same text" means (one
+    // implementation, no drift).
+    let example_text = |ex: &Value| -> String {
+        if let Some(rel) = ex.get("relation").and_then(|r| r.as_object()) {
+            let s = rel.get("subject").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let p = rel
+                .get("predicate")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let o = rel.get("object").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if !s.is_empty() || !p.is_empty() || !o.is_empty() {
+                return format!("{s} <SEP> {p} <SEP> {o}");
+            }
+        }
+        ex.get("text")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let item_text = |i: &DataItem| -> String {
+        i.input_fields.text.clone().unwrap_or_else(|| triple_text(i))
+    };
+
+    // Reconcile: raw items imported by THIS stage (source "generated#…")
+    // whose text no longer appears in the new document are stale leftovers
+    // of an earlier generation — remove them so re-imports do not accumulate
+    // orphans. Items with a user decision (approved/curated/rejected) and
+    // items from other stages are never touched.
+    let new_texts: std::collections::HashSet<String> = examples
+        .iter()
+        .map(&example_text)
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut removed_orphans = 0usize;
+    for it in state.storage.list_data_items(dataset_id, None)? {
+        let text = item_text(&it);
+        if it.status == DataItemStatus::Raw
+            && it.source.starts_with("generated#")
+            && !text.is_empty()
+            && !new_texts.contains(&text)
+        {
+            state.storage.delete_data_item(&it.id)?;
+            removed_orphans += 1;
+        }
+    }
+
+    // Existing (text, label) pairs of the surviving items — re-running the
+    // pipeline must not duplicate.
     let mut seen: std::collections::HashSet<(String, String)> = state
         .storage
         .list_data_items(dataset_id, None)?
         .into_iter()
-        .map(|i| {
-            let text = i.input_fields.text.clone().unwrap_or_else(|| triple_text(&i));
-            (text, i.label.clone())
-        })
+        .map(|i| (item_text(&i), i.label.clone()))
         .collect();
 
     let mut added = 0usize;
@@ -1083,31 +1132,25 @@ fn stage_curation(
         };
         // Triple relation (pair/relation examples) or plain text.
         let rel = ex.get("relation");
-        let (input_fields, dedupe_text) = if let Some(rel) = rel.and_then(|r| r.as_object()) {
+        let input_fields = if let Some(rel) = rel.and_then(|r| r.as_object()) {
             let s = rel.get("subject").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
             let p = rel.get("predicate").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
             let o = rel.get("object").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
             if s.is_empty() && p.is_empty() && o.is_empty() {
-                (InputFields { text: Some(String::new()), ..Default::default() }, String::new())
+                InputFields { text: Some(String::new()), ..Default::default() }
             } else {
-                let dt = format!("{s} <SEP> {p} <SEP> {o}");
-                (
-                    InputFields {
-                        subject: Some(s),
-                        predicate: Some(p),
-                        object: Some(o),
-                        ..Default::default()
-                    },
-                    dt,
-                )
+                InputFields {
+                    subject: Some(s),
+                    predicate: Some(p),
+                    object: Some(o),
+                    ..Default::default()
+                }
             }
         } else {
             let text = ex.get("text").and_then(|t| t.as_str()).unwrap_or("").trim().to_string();
-            (
-                InputFields { text: Some(text.clone()), ..Default::default() },
-                text,
-            )
+            InputFields { text: Some(text), ..Default::default() }
         };
+        let dedupe_text = example_text(ex);
         if dedupe_text.is_empty() {
             skipped += 1;
             continue;
@@ -1153,6 +1196,7 @@ fn stage_curation(
     Ok(json!({
         "added": added,
         "skipped": skipped,
+        "removed_orphans": removed_orphans,
         "per_kind": per_kind,
         "source_examples": examples.len(),
     }))

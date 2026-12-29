@@ -1164,6 +1164,15 @@ impl Storage for SqliteStore {
         Ok(rows)
     }
 
+    fn delete_data_item(&self, item_id: &str) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM item_history WHERE item_id = ?1", params![item_id])?;
+        tx.execute("DELETE FROM data_items WHERE id = ?1", params![item_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     fn append_item_history(&self, entry: DataItemHistory) -> Result<()> {
         let conn = self.lock()?;
         conn.execute(

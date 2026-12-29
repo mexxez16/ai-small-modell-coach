@@ -82,6 +82,9 @@ pub trait Storage: Send + Sync {
         dataset_id: &str,
         status: Option<&crate::model::DataItemStatus>,
     ) -> Result<Vec<DataItem>>;
+    /// Delete one item and its history rows (used by the curation-stage
+    /// reconcile pass for stale generated leftovers).
+    fn delete_data_item(&self, item_id: &str) -> Result<()>;
     fn append_item_history(&self, entry: DataItemHistory) -> Result<()>;
     fn list_item_history(&self, item_id: &str) -> Result<Vec<DataItemHistory>>;
 
@@ -397,6 +400,15 @@ impl Storage for InMemoryStore {
             })
             .cloned()
             .collect())
+    }
+
+    fn delete_data_item(&self, item_id: &str) -> Result<()> {
+        self.data_items.write().unwrap().remove(item_id);
+        self.item_history
+            .write()
+            .unwrap()
+            .retain(|h| h.item_id != item_id);
+        Ok(())
     }
 
     fn append_item_history(&self, entry: DataItemHistory) -> Result<()> {

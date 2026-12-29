@@ -891,7 +891,11 @@ fn plan_gen_ex(
             coach_core::CoreError::InvalidQuery(format!("unknown provider {}", body.provider_id))
         })?;
     let expertise = expertise_block(&body.target_component, body.multi_label, &body.example_types);
-    let target_count = body.examples_per_label.unwrap_or(8).max(1);
+    let cfg = crate::pipeline_config::PipelineConfig::load(&state.data_dir);
+    let target_count = body
+        .examples_per_label
+        .unwrap_or(cfg.examples_default_per_label())
+        .max(1);
     let types: Vec<String> = if body.example_types.is_empty() {
         vec!["example".to_string()]
     } else {
@@ -907,7 +911,6 @@ fn plan_gen_ex(
     // file at once); otherwise the rows are CHUNKED and every chunk gets its
     // own per-type call (map-reduce, merged + deduped below) — even a small
     // local model then sees every row across chunks, not a truncated sample.
-    let cfg = crate::pipeline_config::PipelineConfig::load(&state.data_dir);
     let root: Value = serde_json::from_str(&doc.content).unwrap_or(Value::Null);
     let all_rows = collect_rows(&root);
     let total_items = all_rows.len();

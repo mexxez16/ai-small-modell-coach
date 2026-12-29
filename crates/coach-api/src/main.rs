@@ -859,6 +859,166 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn curation_stage_reconcile_removes_orphans() {
+        let app = build_router(AppState::new(AppConfig {
+            port: None,
+            token: None,
+            web_dist: None,
+            data_dir: Some(test_data_dir("curation-reconcile")),
+        }));
+        let doc_v1 = serde_json::json!({"examples": [
+            {"text": "a laptop", "labels": ["object"], "type": "example"},
+            {"text": "old leftover", "labels": ["object"], "type": "example"},
+            {"text": "keep decided", "labels": ["object"], "type": "example"}
+        ]});
+        let create = serde_json::json!({
+            "name": "reconcile-test",
+            "stages": [{"kind": "curation", "config": {"generated_examples": doc_v1.to_string()}}]
+        });
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/data-runs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(create.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(res.status().is_success());
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let run: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let run_id = run["id"].as_str().unwrap().to_string();
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/data-runs/{run_id}/execute"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(res.status().is_success());
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/data-runs/{run_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let run: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let dataset_id = run["dataset_id"].as_str().unwrap().to_string();
+
+        // Approve "keep decided" — a user decision must survive any re-import.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/datasets/{dataset_id}/items"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let items: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let decided = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["text"].as_str() == Some("keep decided"))
+            .unwrap()
+            .clone();
+        let approve = serde_json::json!({
+            "id": decided["id"].as_str().unwrap(),
+            "text": "keep decided",
+            "label": "object",
+            "status": "approved"
+        });
+        let res = app
+            .clone()
+            .oneshot(
+                Request::put(format!("/api/datasets/{dataset_id}/items"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(approve.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(res.status().is_success());
+
+        // Re-import with a changed document: "old leftover" and "keep decided"
+        // are gone from the document, "a phone" is new.
+        let doc_v2 = serde_json::json!({"examples": [
+            {"text": "a laptop", "labels": ["object"], "type": "example"},
+            {"text": "a phone", "labels": ["object"], "type": "example"}
+        ]});
+        let update = serde_json::json!({
+            "stages": [{"kind": "curation", "config": {"generated_examples": doc_v2.to_string()}}]
+        });
+        let res = app
+            .clone()
+            .oneshot(
+                Request::put(format!("/api/data-runs/{run_id}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(update.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(res.status().is_success());
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/data-runs/{run_id}/execute"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(res.status().is_success());
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let run: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        // Exactly one raw orphan ("old leftover") removed; the approved item
+        // is never touched even though its text left the document.
+        assert_eq!(
+            run["results"]["stage_0_curation"]["removed_orphans"].as_u64(),
+            Some(1),
+            "results: {}",
+            run["results"]
+        );
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/datasets/{dataset_id}/items"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let items: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let arr = items.as_array().unwrap();
+        assert_eq!(arr.len(), 3, "items: {arr:?}");
+        let texts: Vec<&str> = arr
+            .iter()
+            .map(|i| i["text"].as_str().unwrap())
+            .collect();
+        assert!(!texts.contains(&"old leftover"), "orphan was not removed");
+        let decided = arr
+            .iter()
+            .find(|i| i["text"].as_str() == Some("keep decided"))
+            .expect("approved item must survive the reconcile");
+        assert_eq!(decided["status"].as_str(), Some("approved"));
+        assert!(texts.contains(&"a phone"), "new example was not imported");
+    }
+
+    #[tokio::test]
 
     async fn query_parses() {
 

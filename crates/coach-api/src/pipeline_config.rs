@@ -57,6 +57,10 @@ pub struct ExamplesCfg {
     /// values let the model see more of large files at the cost of more
     /// LLM calls (chunks x example types).
     pub max_chunks: usize,
+    /// Default target examples per label when the request does not send
+    /// examples_per_label (API-direct calls; the UI always sends its input
+    /// value). Keep in sync with the UI default in DataRuns.tsx.
+    pub default_per_label: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,7 +91,10 @@ impl Default for PipelineConfig {
                 analysis_chunk_chars: 8_000,
                 max_analysis_chunks: 8,
             },
-            examples: ExamplesCfg { max_chunks: 8 },
+            examples: ExamplesCfg {
+                max_chunks: 8,
+                default_per_label: 8,
+            },
         }
     }
 }
@@ -155,6 +162,11 @@ impl PipelineConfig {
     /// Max row-chunks per generate-examples run (even-spread cap).
     pub fn examples_max_chunks(&self) -> usize {
         self.examples.max_chunks.max(1)
+    }
+
+    /// Default target examples per label for generate-examples.
+    pub fn examples_default_per_label(&self) -> u32 {
+        self.examples.default_per_label.max(1)
     }
 
     /// Max chunks for the whole-file LLM analysis (analyze-file).
