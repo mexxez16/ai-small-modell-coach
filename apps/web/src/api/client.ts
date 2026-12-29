@@ -190,6 +190,19 @@ export class ApiError extends Error {
   }
 }
 
+/** Read the backend error detail ({"error": "..."} or {"detail": "..."}) for
+ * user-facing messages instead of showing only the HTTP status. */
+export async function readErrorDetail(res: Response): Promise<string> {
+  try {
+    const d = (await res.json()) as { error?: unknown; detail?: unknown };
+    if (d && typeof d.error === "string") return d.error;
+    if (d && typeof d.detail === "string") return d.detail;
+  } catch {
+    // non-JSON error body — fall through to the status
+  }
+  return `HTTP ${res.status}`;
+}
+
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";

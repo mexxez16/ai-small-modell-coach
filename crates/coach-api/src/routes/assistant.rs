@@ -1343,11 +1343,30 @@ fn default_docs_subdir() -> String {
     "website/docs".to_string()
 }
 
-fn sanitize_version(version: &str) -> String {
-    version
+/// Version strings become a directory name under docs_root. Reject anything
+/// outside a conservative charset instead of silently dropping characters,
+/// and reject "." / ".." outright: the starts_with guard in docs_pull is
+/// component-based and would not catch a ".." component.
+fn sanitize_version(version: &str) -> Result<String, ApiError> {
+    if version.is_empty() {
+        return Err(ApiError(coach_core::CoreError::InvalidQuery(
+            "version must not be empty".into(),
+        )));
+    }
+    if version == "." || version == ".." {
+        return Err(ApiError(coach_core::CoreError::InvalidQuery(
+            "illegal version path".into(),
+        )));
+    }
+    if !version
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
-        .collect::<String>()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err(ApiError(coach_core::CoreError::InvalidQuery(
+            "version may only contain ASCII letters, digits, dot, dash and underscore".into(),
+        )));
+    }
+    Ok(version.to_string())
 }
 
 /// `POST /api/assistant/docs/pull` — shallow git clone of the spaCy repo,
@@ -1356,10 +1375,16 @@ fn sanitize_version(version: &str) -> String {
 pub async fn docs_pull(
     Json(body): Json<DocsPullRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let version = sanitize_version(&body.version);
-    if version.is_empty() {
+    let version = sanitize_version(&body.version)?;
+    // subdir is joined onto the fresh temp clone — keep it a plain relative
+    // path (no root, no "..") so reads stay inside the clone.
+    if body.subdir.is_empty()
+        || !std::path::Path::new(&body.subdir)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
         return Err(ApiError(coach_core::CoreError::InvalidQuery(
-            "version must not be empty".into(),
+            "subdir must be a plain relative path".into(),
         )));
     }
     let temp = std::env::temp_dir().join(format!("coach-docs-pull-{}", coach_core::model::new_id()));
@@ -1551,7 +1576,7 @@ fn newest_mirror() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_protocol;
+    use super::{parse_protocol, sanitize_version};
 
     #[test]
     fn parses_wrapped_protocol_object() {
@@ -1567,6 +1592,21 @@ mod tests {
         let (reply, actions) = parse_protocol("Normale Antwort ohne Protokoll.");
         assert_eq!(reply, "Normale Antwort ohne Protokoll.");
         assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn version_rejects_traversal_and_bad_charset() {
+        assert!(sanitize_version("..").is_err());
+        assert!(sanitize_version(".").is_err());
+        assert!(sanitize_version("").is_err());
+        assert!(sanitize_version("../etc").is_err());
+        assert!(sanitize_version("v1.0 beta").is_err());
+    }
+
+    #[test]
+    fn version_accepts_conservative_charset() {
+        assert_eq!(sanitize_version("v3.8.3").ok().as_deref(), Some("v3.8.3"));
+        assert_eq!(sanitize_version("2024-01_02").ok().as_deref(), Some("2024-01_02"));
     }
 }
 

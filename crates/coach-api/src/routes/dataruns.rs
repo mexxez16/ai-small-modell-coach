@@ -198,12 +198,14 @@ pub async fn delete_data_run(
 
 // --- Pipeline engine ---------------------------------------------------------
 
+/// Slug for export folder/file names. Unicode letters and digits are kept
+/// (user-facing names may contain umlauts etc.); anything else becomes '-'.
 fn kebab(name: &str) -> String {
     let cleaned: String = name
         .trim()
         .to_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
         .collect();
     let mut out = cleaned
         .split('-')
@@ -1631,11 +1633,20 @@ pub async fn create_export_bundle(
         .unwrap_or_default();
     let mut copied_sources: Vec<String> = Vec::new();
     let mut skipped_sources: Vec<String> = Vec::new();
+    let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for sid in &source_ids {
         match state.storage.get_source_doc(sid) {
             Ok(doc) => {
                 let safe = kebab(&doc.name);
-                let name = if safe.is_empty() { format!("source-{sid}") } else { safe };
+                let base = if safe.is_empty() { format!("source-{sid}") } else { safe };
+                // Distinct source names can slugify to the same file name
+                // ("Map 1" vs "Map-1") — never overwrite silently.
+                let mut name = base.clone();
+                let mut n = 2;
+                while !used_names.insert(name.clone()) {
+                    name = format!("{base}-{n}");
+                    n += 1;
+                }
                 std::fs::write(input_dir.join(format!("{name}.txt")), doc.content)
                     .map_err(CoreError::Io)?;
                 copied_sources.push(format!("{name}.txt"));
@@ -1980,5 +1991,29 @@ mod stage_health_tests {
         assert_eq!(hs[1]["health"]["level"], "error");
         assert_eq!(hs[1]["executed"], false);
         assert!(hs[1]["error"].as_str().unwrap().contains("chunk needs source_id"));
+    }
+}
+
+#[cfg(test)]
+mod kebab_tests {
+    use super::kebab;
+
+    #[test]
+    fn keeps_unicode_letters_and_digits() {
+        assert_eq!(kebab("Mapping Übersicht"), "mapping-übersicht");
+        assert_eq!(kebab("Map 1"), "map-1");
+        assert_eq!(kebab("BFO_Entity_Classification.json"), "bfo-entity-classification-json");
+    }
+
+    #[test]
+    fn distinct_names_can_collide() {
+        // Documents why the export loop de-duplicates file names.
+        assert_eq!(kebab("Map 1"), kebab("Map-1"));
+    }
+
+    #[test]
+    fn falls_back_when_nothing_remains() {
+        assert_eq!(kebab(""), "unlabeled");
+        assert_eq!(kebab("---"), "unlabeled");
     }
 }

@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { api, type DataRun, type DataRunStage, type DataSession, type SourceDoc } from "../api/client";
+import { api, readErrorDetail, type DataRun, type DataRunStage, type DataSession, type SourceDoc } from "../api/client";
 import CodeEditor from "../components/CodeEditor";
 import HelpBubble from "../components/HelpBubble";
 import { PromptPreviewDetails, usePromptPreview } from "../components/PromptPreview";
@@ -277,7 +277,7 @@ function StepConfigControls({
       setDirty(false);
       setMsg("Config saved — section updated.");
     } else {
-      setMsg(`Saving failed (${res.status}).`);
+      setMsg(`Saving failed: ${await readErrorDetail(res)}`);
     }
   };
 
@@ -473,18 +473,6 @@ const ARCH_META: Record<string, {
 };
 
 type SortKey = "name" | "status" | "session" | "updated_at";
-
-/** Read the backend error detail ({"error": "..."}) for user-facing notes
- * instead of showing only the HTTP status. */
-async function readErrorDetail(res: Response): Promise<string> {
-  try {
-    const d = await res.json();
-    if (d && typeof d.error === "string") return d.error;
-  } catch {
-    // non-JSON error body — fall through to the status
-  }
-  return `HTTP ${res.status}`;
-}
 
 type RunConfig = {
   sourceId: string;
@@ -914,7 +902,7 @@ export default function DataRuns() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: file.name, content_base64: btoa(binary) }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await readErrorDetail(res));
       const doc = await res.json();
       setSources((prev) => [...prev, doc]);
       updateAndPersist("sourceId", doc.id);
@@ -1077,7 +1065,7 @@ export default function DataRuns() {
           ...(mapPreview.override ? { system: mapPreview.override.system, user: mapPreview.override.user } : {}),
         }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await readErrorDetail(res));
       const d = await res.json();
       const m = d.mapping ?? {};
       setMappingBackup({ ...mapping });
@@ -1130,7 +1118,7 @@ export default function DataRuns() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ provider_id: cfg.providerId }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await readErrorDetail(res));
       const d = await res.json();
       const summary = String(d.summary ?? "");
       setFileAnalysis({ summary, chunks: Number(d.chunks ?? 0) });
@@ -1207,7 +1195,7 @@ export default function DataRuns() {
           file_analysis: cfg.useFileAnalysis && cfg.fileAnalysis ? cfg.fileAnalysis : undefined,
         }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await readErrorDetail(res));
       const data = await res.json();
       const pt: Record<string, number> =
         data.per_type && typeof data.per_type === "object"
@@ -1441,8 +1429,7 @@ export default function DataRuns() {
         }),
       });
       if (!res.ok) {
-        const detail = await res.json().catch(() => null);
-        throw new Error(detail?.detail || detail?.error || `HTTP ${res.status}`);
+        throw new Error(await readErrorDetail(res));
       }
       const data = await res.json();
       setLabelFieldGuessed(Boolean(data.label_field_guessed));
@@ -1492,7 +1479,7 @@ export default function DataRuns() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ labels }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await readErrorDetail(res));
       const data: VocabCheckResult = await res.json();
       setVocabCheck(data);
       // Checkboxes: missing preselected (accept); unknown default: drop.
@@ -1565,7 +1552,7 @@ export default function DataRuns() {
           vocabulary: vocabCheck.vocabulary,
         }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await readErrorDetail(res));
       const data = await res.json();
       const mapping: Record<string, string | null> = {};
       for (const m of Array.isArray(data.mapping) ? data.mapping : []) {
@@ -1611,7 +1598,7 @@ export default function DataRuns() {
           vocabulary: vocabCheck.vocabulary,
         }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await readErrorDetail(res));
       const data = await res.json();
       if (typeof data.raw === "string") setRawProposal(data.raw);
       const labels = (Array.isArray(data.labels) ? data.labels : []).map((p: { label: string }) => p.label);
@@ -1716,7 +1703,7 @@ export default function DataRuns() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ dev_ratio: devRatio, version: detail.version ?? 1 }),
       });
-      if (!res.ok) throw new Error(`export bundle failed (${res.status})`);
+      if (!res.ok) throw new Error(`export bundle failed: ${await readErrorDetail(res)}`);
       const out = (await res.json()) as {
         folder_path?: string;
         train?: number;
@@ -2449,7 +2436,7 @@ export default function DataRuns() {
     if (!res || !res.ok) {
       // Roll back the optimistic update and surface the failure.
       setRunItems((prev) => prev.map((i) => (i.id === itemId ? item : i)));
-      setError(`Updating the item status failed${res ? ` (HTTP ${res.status})` : " (network error)"} — the change was rolled back.`);
+      setError(`Updating the item status failed: ${res ? await readErrorDetail(res) : "network error"} — the change was rolled back.`);
     }
   };
 
@@ -3795,6 +3782,7 @@ export default function DataRuns() {
                         className="input"
                         style={{ width: 160 }}
                         placeholder="New set name"
+                        title="Letters, digits, spaces, dot, underscore, dash (max 64 chars)"
                         value={suggestionSetName}
                         onChange={(e) => setSuggestionSetName(e.target.value)}
                       />
@@ -4212,7 +4200,7 @@ export default function DataRuns() {
         if (!res || !res.ok) {
           // Roll back the optimistic update and surface the failure.
           setRunItems((prev) => prev.map((i) => (i.id === id ? item : i)));
-          setError(`Updating the item label failed${res ? ` (HTTP ${res.status})` : " (network error)"} — the change was rolled back.`);
+          setError(`Updating the item label failed: ${res ? await readErrorDetail(res) : "network error"} — the change was rolled back.`);
         }
       }}
     />

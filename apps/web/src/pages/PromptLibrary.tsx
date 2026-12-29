@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import CodeEditor from "../components/CodeEditor";
 import { shortDate } from "../format";
+import { readErrorDetail } from "../api/client";
 
 /** Persistent prompt library: user prompts (label analysis, chat seeds)
  * and system prompts. Table with type sorting, purpose cross-reference into
@@ -87,7 +88,7 @@ export default function PromptLibrary() {
   const load = useCallback(async () => {
     try {
       const res = await fetch("/api/prompts");
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await readErrorDetail(res));
       const data = await res.json();
       setPrompts(
         Array.isArray(data.prompts)
@@ -148,8 +149,7 @@ export default function PromptLibrary() {
         body: JSON.stringify(draft),
       });
       if (!res.ok) {
-        const detail = await res.json().catch(() => null);
-        throw new Error(detail?.detail || detail?.error || `HTTP ${res.status}`);
+        throw new Error(await readErrorDetail(res));
       }
       setNote(`Saved: ${draft.name.trim()}`);
       setDraft(null);
@@ -167,7 +167,7 @@ export default function PromptLibrary() {
     setError(null);
     try {
       const res = await fetch(`/api/prompts/${p.id}`, { method: "DELETE" });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await readErrorDetail(res));
       if (draft?.id === p.id) {
         setDraft(null);
         setExpandedId(null);
@@ -263,8 +263,7 @@ export default function PromptLibrary() {
                     body: JSON.stringify(copy),
                   });
                   if (!res.ok) {
-                    const detail = await res.json().catch(() => null);
-                    throw new Error(detail?.detail || detail?.error || `HTTP ${res.status}`);
+                    throw new Error(await readErrorDetail(res));
                   }
                   setNote(`Saved: ${copy.name}`);
                   setViewId(null);
@@ -306,8 +305,7 @@ export default function PromptLibrary() {
                     body: JSON.stringify(copyBody),
                   });
                   if (!res.ok) {
-                    const detail = await res.json().catch(() => null);
-                    throw new Error(detail?.detail || detail?.error || `HTTP ${res.status}`);
+                    throw new Error(await readErrorDetail(res));
                   }
                   setNote(`Saved copy: ${copyBody.name}`);
                   setViewId(null);

@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import HelpBubble from "../components/HelpBubble";
 import CodeEditor from "../components/CodeEditor";
-import { api } from "../api/client";
+import { api, readErrorDetail } from "../api/client";
 
 type DataItem = {
   id: string;
@@ -173,7 +173,7 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: sourceName || `source-${Date.now()}`, content: sourceContent }),
       });
-      if (!res.ok) throw new Error(`upload failed (${res.status})`);
+      if (!res.ok) throw new Error(`upload failed: ${await readErrorDetail(res)}`);
       const doc = (await res.json()) as SourceDoc;
       setSources((prev) => [doc as never, ...prev]);
       setSourceName("");
@@ -194,7 +194,7 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
     }
     try {
       const res = await fetch(`/api/sources/${encodeURIComponent(docId)}`);
-      if (!res.ok) throw new Error(`load failed (${res.status})`);
+      if (!res.ok) throw new Error(`load failed: ${await readErrorDetail(res)}`);
       const doc = (await res.json()) as SourceDoc & { content: string };
       setViewingSource({ id: docId, content: doc.content });
     } catch (err) {
@@ -216,7 +216,7 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
           label: chunkLabel,
         }),
       });
-      if (!res.ok) throw new Error(`chunking failed (${res.status})`);
+      if (!res.ok) throw new Error(`chunking failed: ${await readErrorDetail(res)}`);
       const data = (await res.json()) as { created_items: number; dataset_id: string };
       setNotice(
         `${data.created_items} items created from the source (${chunkStrategy}). Partition: ${data.dataset_id.slice(0, 8)}…`,
@@ -248,7 +248,7 @@ export default function TrainingData({ mode = "runs" }: TrainingDataProps) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      if (!res.ok) throw new Error(`annotation failed (${res.status})`);
+      if (!res.ok) throw new Error(`annotation failed: ${await readErrorDetail(res)}`);
       const data = (await res.json()) as { annotated: number; failed: number; errors: string[] };
       setNotice(
         `AI annotation: ${data.annotated} annotated, ${data.failed} skipped.`,

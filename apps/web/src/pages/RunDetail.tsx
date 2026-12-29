@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 
-import { api, Run } from "../api/client";
+import { api, readErrorDetail, Run } from "../api/client";
 import { SERIES_COLORS, shortDate, statusBadge } from "../format";
 
 type Series = { name: string; points: Array<{ x: number; y: number }> };
@@ -180,8 +180,8 @@ export default function RunDetail() {
       })
       .catch(() => undefined);
     fetch(`/api/runs/${runId}/metrics`)
-      .then((r) => {
-        if (!r.ok) throw new Error(`metrics fetch failed (${r.status})`);
+      .then(async (r) => {
+        if (!r.ok) throw new Error(`metrics fetch failed: ${await readErrorDetail(r)}`);
         return r.json();
       })
       .then((metrics: Array<{ name: string; step: number; value: number }>) => {
