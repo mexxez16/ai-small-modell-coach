@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { api, type DataRun, type DataRunStage, type DataSession, type SourceDoc } from "../api/client";
 import CodeEditor from "../components/CodeEditor";
 import HelpBubble from "../components/HelpBubble";
-import { PromptAnalysisLine, PromptPreviewDetails, usePromptPreview } from "../components/PromptPreview";
+import { PromptPreviewDetails, usePromptPreview } from "../components/PromptPreview";
 import PromptChatBox from "../components/PromptChatBox";
 import ReviewDeck from "../components/ReviewDeck";
 import { itemStatusBadge, shortDate, statusBadge } from "../format";
@@ -3464,6 +3464,7 @@ export default function DataRuns() {
                 <PromptPreviewDetails
                   open={mapPreview.open}
                   onOpenChange={mapPreview.setOpen}
+                  analysis={mapPreview.analysis}
                   description="Rendered from the current source (schema evidence + content excerpt) via the preview endpoint — no model call. Edits are sent as overrides with &quot;Suggest mapping (LLM)&quot;."
                   warning={!cfg.sourceId ? "Select a source in card 1 to render the preview." : null}
                   loading={mapPreview.loading}
@@ -3621,13 +3622,13 @@ export default function DataRuns() {
                         </label>
                         <span className="stat-label">Merge: union (deterministic)</span>
                       </div>
-                      {cfg.sourceId && <PromptAnalysisLine analysis={labelPreview.analysis} />}
                     </>
                   )}
                   {labelMode === "llm" && (
                     <PromptPreviewDetails
                       open={labelPreview.open}
                       onOpenChange={labelPreview.setOpen}
+                      analysis={labelPreview.analysis}
                       description={cfg.labelChunkMode === "off"
                         ? "Rendered from the current settings (source, mapping checkbox, user prompt) via the preview endpoint — no model call. Edits are sent as overrides with &quot;Get label suggestions&quot;."
                         : "Chunk mode: template with {rows} — the placeholder is replaced with the rows of each chunk call (without the placeholder the rows section is appended). Edits are sent as overrides with &quot;Get label suggestions&quot;.}"}

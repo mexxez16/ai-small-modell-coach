@@ -1360,6 +1360,8 @@ struct SuggestPrompt {
     /// Chars of everything except the rows section (system + prefix +
     /// suffix) — basis for the deterministic per-call token estimate.
     global_chars: usize,
+    /// Chars of the system prompt alone — for the system/user token split.
+    system_chars: usize,
     all_rows: Vec<Value>,
     include_budget: usize,
     sampled_rows: usize,
@@ -1509,14 +1511,15 @@ fn build_suggest_prompt(
     }
     let user = format!("{user_prefix}{rows_section}{user_suffix}");
     let user_template = format!("{user_prefix}{{rows}}{user_suffix}");
-    let global_chars =
-        system.chars().count() + user_prefix.chars().count() + user_suffix.chars().count();
+    let system_chars = system.chars().count();
+    let global_chars = system_chars + user_prefix.chars().count() + user_suffix.chars().count();
 
     Ok(SuggestPrompt {
         system,
         user,
         user_template,
         global_chars,
+        system_chars,
         all_rows,
         include_budget,
         sampled_rows: rows.len(),
@@ -1546,6 +1549,13 @@ struct SuggestChunkPlan {
     calls: usize,
     est_tokens_per_call_max: usize,
     est_tokens_total: usize,
+    /// System-prompt token split (constant per call).
+    system_est_tokens: usize,
+    system_est_tokens_total: usize,
+    /// User-prompt token split (varies per chunk via the rows section).
+    user_global_est_tokens: usize,
+    user_est_tokens_per_call_max: usize,
+    user_est_tokens_total: usize,
     warnings: Vec<String>,
 }
 
@@ -1564,6 +1574,15 @@ impl SuggestChunkPlan {
             "sampled": self.sampled,
             "est_tokens_per_call_max": self.est_tokens_per_call_max,
             "est_tokens_total": self.est_tokens_total,
+            "system": {
+                "est_tokens": self.system_est_tokens,
+                "est_tokens_total": self.system_est_tokens_total,
+            },
+            "user": {
+                "global_est_tokens": self.user_global_est_tokens,
+                "est_tokens_per_call_max": self.user_est_tokens_per_call_max,
+                "est_tokens_total": self.user_est_tokens_total,
+            },
             "warnings": self.warnings,
         })
     }
@@ -1572,6 +1591,7 @@ impl SuggestChunkPlan {
 fn plan_suggest_chunks(
     all_rows: &[Value],
     global_chars: usize,
+    system_chars: usize,
     chunk_tokens: usize,
     max_calls: usize,
     num_ctx: u32,
@@ -1588,12 +1608,19 @@ fn plan_suggest_chunks(
             calls: sc_mul,
             est_tokens_per_call_max: 0,
             est_tokens_total: 0,
+            system_est_tokens: 0,
+            system_est_tokens_total: 0,
+            user_global_est_tokens: 0,
+            user_est_tokens_per_call_max: 0,
+            user_est_tokens_total: 0,
             warnings: vec![
                 "No flat rows found — chunking is not applicable; a single call with a content excerpt is used.".into(),
             ],
         };
     }
     let mut warnings: Vec<String> = Vec::new();
+    let system_est = system_chars / cpt + 1;
+    let user_global_chars = global_chars.saturating_sub(system_chars);
     let chunk_chars = (chunk_tokens.max(1) * cpt).max(cpt);
     let rows_budget = chunk_chars.saturating_sub(global_chars).max(2000);
     if global_chars >= chunk_chars {
@@ -1633,11 +1660,16 @@ fn plan_suggest_chunks(
     let mut chunks: Vec<SuggestChunk> = Vec::new();
     let mut est_max = 0usize;
     let mut est_total = 0usize;
+    let mut user_est_max = 0usize;
+    let mut user_est_total = 0usize;
     for c in &kept {
         let chars = c.chars + 64; // chunk header estimate
-        let est_tokens = (global_chars + chars) / cpt + 1;
+        let user_est = (user_global_chars + chars) / cpt + 1;
+        let est_tokens = system_est + user_est;
         est_max = est_max.max(est_tokens);
         est_total += est_tokens * sc_mul;
+        user_est_max = user_est_max.max(user_est);
+        user_est_total += user_est * sc_mul;
         chunks.push(SuggestChunk {
             row_indices: c.row_indices.clone(),
             chars,
@@ -1649,14 +1681,20 @@ fn plan_suggest_chunks(
             "Largest chunk call ≈{est_max} tokens exceeds the provider context window (num_ctx={num_ctx}) — reduce the chunk size."
         ));
     }
+    let calls = chunks.len() * sc_mul;
     SuggestChunkPlan {
         applicable: true,
-        calls: chunks.len() * sc_mul,
+        calls,
         chunks,
         chunks_total,
         sampled,
         est_tokens_per_call_max: est_max,
         est_tokens_total: est_total,
+        system_est_tokens: system_est,
+        system_est_tokens_total: system_est * calls,
+        user_global_est_tokens: user_global_chars / cpt + 1,
+        user_est_tokens_per_call_max: user_est_max,
+        user_est_tokens_total: user_est_total,
         warnings,
     }
 }
@@ -1767,7 +1805,9 @@ pub async fn suggest_labels_preview(
     let mut analysis = if mode == "off" {
         // Single-call analysis from the rendered prompt (legacy mode).
         let cpt = crate::pipeline_config::CHARS_PER_TOKEN as usize;
-        let est = (prompt.system.chars().count() + prompt.user.chars().count()) / cpt + 1;
+        let system_est = prompt.system.chars().count() / cpt + 1;
+        let user_est = prompt.user.chars().count() / cpt + 1;
+        let est = system_est + user_est;
         let calls = if body.self_consistency { 3 } else { 1 };
         let mut warnings = Vec::new();
         if est > num_ctx as usize {
@@ -1783,12 +1823,23 @@ pub async fn suggest_labels_preview(
             "sampled": prompt.sampled_rows < prompt.total_rows,
             "est_tokens_per_call_max": est,
             "est_tokens_total": est * calls,
+            "system": {
+                "chars": prompt.system.chars().count(),
+                "est_tokens": system_est,
+                "est_tokens_total": system_est * calls,
+            },
+            "user": {
+                "chars": prompt.user.chars().count(),
+                "est_tokens_per_call_max": user_est,
+                "est_tokens_total": user_est * calls,
+            },
             "warnings": warnings,
         })
     } else {
         plan_suggest_chunks(
             &prompt.all_rows,
             prompt.global_chars,
+            prompt.system_chars,
             chunk_tokens,
             chunk_max_calls,
             num_ctx,
@@ -1885,6 +1936,7 @@ pub async fn suggest_labels(
         let plan = plan_suggest_chunks(
             &all_rows,
             prompt.global_chars,
+            prompt.system_chars,
             chunk_tokens,
             chunk_max_calls,
             provider.num_ctx,
@@ -2198,9 +2250,28 @@ pub async fn suggest_mapping_llm_preview(
     Json(body): Json<SuggestMappingLlmPreviewRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let doc = state.storage.get_source_doc(&source_id)?;
-    let (system, user, _evidence, _rows) =
+    let (system, user, _evidence, rows) =
         build_mapping_llm_prompts(&doc.name, &doc.content, &body.instruction, &state.data_dir);
-    Ok(Json(json!({ "system": system, "user": user })))
+    let cpt = crate::pipeline_config::CHARS_PER_TOKEN as usize;
+    let system_est = system.chars().count() / cpt + 1;
+    let user_est = user.chars().count() / cpt + 1;
+    Ok(Json(json!({
+        "system": system,
+        "user": user,
+        "analysis": {
+            "mode": "off",
+            "applicable": true,
+            "calls": 1,
+            "chunks": [{"i": 1, "rows": rows, "chars": user.chars().count(), "est_tokens": system_est + user_est}],
+            "chunks_total": 1,
+            "sampled": false,
+            "est_tokens_per_call_max": system_est + user_est,
+            "est_tokens_total": system_est + user_est,
+            "system": { "chars": system.chars().count(), "est_tokens": system_est, "est_tokens_total": system_est },
+            "user": { "chars": user.chars().count(), "est_tokens_per_call_max": user_est, "est_tokens_total": user_est },
+            "warnings": [],
+        },
+    })))
 }
 
 /// `POST /api/imports/{source_id}/analyze-file` — M6: optional LLM analysis of
@@ -2649,7 +2720,7 @@ mod tests {
             .collect();
         // global 4000 chars, chunk budget 2000 tokens = 8000 chars
         // -> rows budget 4000 chars -> ~2 rows/chunk -> many chunks, capped to 6 spread
-        let plan = plan_suggest_chunks(&rows, 4000, 2000, 6, 8192, false);
+        let plan = plan_suggest_chunks(&rows, 4000, 1000, 2000, 6, 8192, false);
         assert!(plan.applicable);
         assert!(plan.chunks_total > 6);
         assert!(plan.sampled);
@@ -2661,12 +2732,16 @@ mod tests {
         assert!(plan.est_tokens_per_call_max > 0);
         assert!(plan.est_tokens_total >= plan.est_tokens_per_call_max);
         assert!(plan.warnings.is_empty());
+        // system/user token split
+        assert_eq!(plan.system_est_tokens_total, plan.system_est_tokens * plan.calls);
+        assert!(plan.user_est_tokens_per_call_max > 0);
+        assert!(plan.user_est_tokens_total >= plan.user_est_tokens_per_call_max);
     }
 
     #[test]
     fn chunk_plan_self_consistency_multiplies_calls() {
         let rows: Vec<Value> = (0..10).map(|i| json!({"i": i})).collect();
-        let plan = plan_suggest_chunks(&rows, 100, 8000, 6, 8192, true);
+        let plan = plan_suggest_chunks(&rows, 100, 50, 8000, 6, 8192, true);
         assert_eq!(plan.calls, plan.chunks.len() * 3);
     }
 
@@ -2676,13 +2751,13 @@ mod tests {
             .map(|i| json!({"i": i, "text": "x".repeat(2000)}))
             .collect();
         // tiny num_ctx -> the estimate must produce a warning
-        let plan = plan_suggest_chunks(&rows, 1000, 100_000, 6, 1000, false);
+        let plan = plan_suggest_chunks(&rows, 1000, 500, 100_000, 6, 1000, false);
         assert!(!plan.warnings.is_empty());
     }
 
     #[test]
     fn chunk_plan_not_applicable_without_rows() {
-        let plan = plan_suggest_chunks(&[], 1000, 2000, 6, 8192, false);
+        let plan = plan_suggest_chunks(&[], 1000, 500, 2000, 6, 8192, false);
         assert!(!plan.applicable);
         assert!(!plan.warnings.is_empty());
     }

@@ -1623,3 +1623,40 @@ h4.panel-title { margin: 12px 0 6px; }
 .stage-chevron:hover::before { border-left-color: var(--color-accent); }
 .stage-chevron-spacer { flex: 0 0 auto; width: 14px; }
 .pipeline-overview-row { min-height: 28px; }
+
+/* Prompt preview sub-card (4.2 Label Strategy, 4.1 Field Mapping): own
+   collapsible card around all prompt information. */
+.prompt-subcard {
+  margin-top: 10px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md, 10px);
+  background: color-mix(in srgb, var(--color-surface) 55%, transparent);
+  padding: 10px 12px;
+}
+.prompt-subcard > summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.prompt-subcard > summary::-webkit-details-marker { display: none; }
+.prompt-subcard > summary::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 0;
+  height: 0;
+  border-top: 5px solid transparent;
+  border-bottom: 5px solid transparent;
+  border-left: 7px solid var(--color-text-muted);
+  transition: transform 120ms ease;
+}
+.prompt-subcard[open] > summary::before { transform: rotate(90deg); }
+.prompt-subcard > summary:hover::before { border-left-color: var(--color-accent); }
+.prompt-subcard-title { font-size: var(--text-md); }
+.prompt-subcard-summary-stats { margin-left: auto; }
+.prompt-subcard[open] > summary { margin-bottom: 10px; }
+.prompt-analysis-table { margin-top: 2px; font-size: var(--text-xs); }
+.prompt-analysis-table th,
+.prompt-analysis-table td { padding: 4px 8px; }

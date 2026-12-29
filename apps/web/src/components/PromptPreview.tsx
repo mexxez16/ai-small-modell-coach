@@ -14,6 +14,13 @@ export type PromptAnalysis = {
   sampled: boolean;
   est_tokens_per_call_max: number;
   est_tokens_total: number;
+  system?: { chars?: number; est_tokens: number; est_tokens_total: number };
+  user?: {
+    chars?: number;
+    global_est_tokens?: number;
+    est_tokens_per_call_max: number;
+    est_tokens_total: number;
+  };
   warnings: string[];
 } | null;
 
@@ -108,16 +115,27 @@ export function PromptPreviewDetails(props: {
   onReset: () => void;
   resetLabel: string;
   overrideActive: boolean;
+  analysis?: PromptAnalysis;
   children?: ReactNode;
 }) {
+  const a = props.analysis;
   return (
-    <details style={{ marginTop: 8 }} onToggle={(e) => props.onOpenChange(e.currentTarget.open)}>
-      <summary style={{ cursor: "pointer", fontSize: 12 }}>
-        <b>Prompt preview</b> — live rendered, editable before the call
+    <details className="prompt-subcard" onToggle={(e) => props.onOpenChange(e.currentTarget.open)}>
+      <summary>
+        <b className="panel-title prompt-subcard-title">Prompt Preview</b>
+        {a && (
+          <span className="stat-label prompt-subcard-summary-stats">
+            {a.calls} call{a.calls === 1 ? "" : "s"}
+            {a.chunks_total > 1 ? ` · ${a.chunks.length}/${a.chunks_total} chunks` : ""} · ≈
+            {a.est_tokens_per_call_max} tokens/call · ≈{a.est_tokens_total} total
+          </span>
+        )}
       </summary>
-      <p className="stat-label" style={{ marginTop: 2 }}>
-        {props.description}
-      </p>
+      <div className="prompt-subcard-body">
+        <PromptAnalysisTable analysis={a ?? null} />
+        <p className="stat-label" style={{ marginTop: 6 }}>
+          {props.description}
+        </p>
       {props.warning && (
         <p className="stat-label" style={{ color: "var(--color-warning)" }}>
           {props.warning}
@@ -159,7 +177,72 @@ export function PromptPreviewDetails(props: {
           </span>
         )}
       </div>
+      </div>
     </details>
+  );
+}
+
+/** Full deterministic prompt analysis table: calls, tokens per call, total
+ * over all calls — split into system prompt and user prompt. Rendered from
+ * the preview-endpoint analysis; no LLM call involved. */
+export function PromptAnalysisTable({ analysis }: { analysis: PromptAnalysis }) {
+  if (!analysis) return null;
+  const sys = analysis.system;
+  const usr = analysis.user;
+  return (
+    <table className="table prompt-analysis-table">
+      <thead>
+        <tr>
+          <th>Prompt analysis (deterministic, ≈ tokens)</th>
+          <th>per call</th>
+          <th>total (all calls)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Calls</td>
+          <td colSpan={2}>
+            <b>{analysis.calls}</b>
+            {analysis.chunks_total > 1
+              ? ` — ${analysis.chunks.length} of ${analysis.chunks_total} chunks${analysis.sampled ? " (spread-capped)" : ""}`
+              : ""}
+          </td>
+        </tr>
+        <tr>
+          <td>Tokens per call (max)</td>
+          <td colSpan={2}>≈<b>{analysis.est_tokens_per_call_max}</b></td>
+        </tr>
+        <tr>
+          <td>Total all calls</td>
+          <td colSpan={2}>≈<b>{analysis.est_tokens_total}</b></td>
+        </tr>
+        {sys && (
+          <tr>
+            <td>System prompt</td>
+            <td>≈{sys.est_tokens}</td>
+            <td>≈{sys.est_tokens_total}</td>
+          </tr>
+        )}
+        {usr && (
+          <tr>
+            <td>
+              User prompt
+              {usr.global_est_tokens !== undefined ? ` (global context ≈${usr.global_est_tokens})` : ""}
+            </td>
+            <td>≈{usr.est_tokens_per_call_max}</td>
+            <td>≈{usr.est_tokens_total}</td>
+          </tr>
+        )}
+        {analysis.chunks.length > 1 && (
+          <tr>
+            <td>Chunks (rows / ≈tokens)</td>
+            <td colSpan={2} style={{ fontSize: 11 }}>
+              {analysis.chunks.map((c) => `${c.i}: ${c.rows}r/≈${c.est_tokens}t`).join(" · ")}
+            </td>
+          </tr>
+        )}
+      </tbody>
+    </table>
   );
 }
 
