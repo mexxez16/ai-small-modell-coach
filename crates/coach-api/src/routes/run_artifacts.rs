@@ -21,14 +21,17 @@ use crate::state::AppState;
 const FIELD_MAPS: &str = "field_maps";
 const LABEL_SUGGESTIONS: &str = "label_suggestions";
 
-/// Artifact names must be simple file stems — no path separators, no dotfiles.
+/// Artifact names must be simple file stems — no path separators, no
+/// dotfiles. Spaces and unicode letters/digits are allowed (user-facing
+/// names like "Map 1"); traversal stays impossible because path separators
+/// are excluded from the charset.
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && !name.starts_with('.')
         && name
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-'))
 }
 
 fn artifact_dir(state: &AppState, run_id: &str, kind: &str) -> Result<std::path::PathBuf, ApiError> {
@@ -167,6 +170,8 @@ mod tests {
         assert!(valid_name("bfo-v2"));
         assert!(valid_name("map_2026.01"));
         assert!(valid_name("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(valid_name("Map 1"));
+        assert!(valid_name("Mapping Übersicht"));
     }
 
     #[test]
@@ -175,7 +180,7 @@ mod tests {
         assert!(!valid_name("../etc"));
         assert!(!valid_name("a/b"));
         assert!(!valid_name(".hidden"));
-        assert!(!valid_name("a b"));
+        assert!(!valid_name("a\\b"));
         assert!(!valid_name(&"x".repeat(65)));
     }
 }

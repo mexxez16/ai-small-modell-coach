@@ -474,6 +474,18 @@ const ARCH_META: Record<string, {
 
 type SortKey = "name" | "status" | "session" | "updated_at";
 
+/** Read the backend error detail ({"error": "..."}) for user-facing notes
+ * instead of showing only the HTTP status. */
+async function readErrorDetail(res: Response): Promise<string> {
+  try {
+    const d = await res.json();
+    if (d && typeof d.error === "string") return d.error;
+  } catch {
+    // non-JSON error body — fall through to the status
+  }
+  return `HTTP ${res.status}`;
+}
+
 type RunConfig = {
   sourceId: string;
   useChunk: boolean;
@@ -1146,7 +1158,11 @@ export default function DataRuns() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    setMappingNote(res.ok ? "Mapping saved — applies to all runs of this source." : `Saving failed (${res.status}).`);
+    if (res.ok) {
+      setMappingNote("Mapping saved — applies to all runs of this source.");
+    } else {
+      setMappingNote(`Saving failed: ${await readErrorDetail(res)}`);
+    }
     if (res.ok) {
       setLabelProposals([]);
       setVocabCheck(null);
@@ -1298,7 +1314,11 @@ export default function DataRuns() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(mappingToShape(mapping)),
     });
-    setMappingNote(res.ok ? `Field map "${name.trim()}" saved to this run.` : `Saving failed (${res.status}).`);
+    if (res.ok) {
+      setMappingNote(`Field map "${name.trim()}" saved to this run.`);
+    } else {
+      setMappingNote(`Saving failed: ${await readErrorDetail(res)}`);
+    }
     if (res.ok) {
       setSelectedFieldMap(name.trim());
       loadRunArtifacts();
@@ -1323,7 +1343,7 @@ export default function DataRuns() {
     if (!runId || !name) return;
     const res = await fetch(`/api/data-runs/${runId}/field-maps/${encodeURIComponent(name)}`, { method: "DELETE" }).catch(() => null);
     if (!res || !res.ok) {
-      setError(`Deleting field map "${name}" failed${res ? ` (HTTP ${res.status})` : " (network error)"}.`);
+      setError(`Deleting field map "${name}" failed: ${res ? await readErrorDetail(res) : "network error"}`);
       return;
     }
     if (selectedFieldMap === name) setSelectedFieldMap("");
@@ -1336,7 +1356,11 @@ export default function DataRuns() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ labels }),
     });
-    setActionNote(res.ok ? `Suggestion set "${name.trim()}" saved to this run.` : `Saving failed (${res.status}).`);
+    if (res.ok) {
+      setActionNote(`Suggestion set "${name.trim()}" saved to this run.`);
+    } else {
+      setActionNote(`Saving failed: ${await readErrorDetail(res)}`);
+    }
     if (res.ok) {
       setSelectedSuggestionSet(name.trim());
       loadRunArtifacts();
@@ -1355,7 +1379,7 @@ export default function DataRuns() {
     if (!runId || !name) return;
     const res = await fetch(`/api/data-runs/${runId}/label-suggestions/${encodeURIComponent(name)}`, { method: "DELETE" }).catch(() => null);
     if (!res || !res.ok) {
-      setError(`Deleting suggestion set "${name}" failed${res ? ` (HTTP ${res.status})` : " (network error)"}.`);
+      setError(`Deleting suggestion set "${name}" failed: ${res ? await readErrorDetail(res) : "network error"}`);
       return;
     }
     if (selectedSuggestionSet === name) {
@@ -3335,6 +3359,7 @@ export default function DataRuns() {
                     className="input"
                     style={{ width: 160 }}
                     placeholder="New map name"
+                    title="Letters, digits, spaces, dot, underscore, dash (max 64 chars)"
                     value={fieldMapName}
                     onChange={(e) => setFieldMapName(e.target.value)}
                   />
