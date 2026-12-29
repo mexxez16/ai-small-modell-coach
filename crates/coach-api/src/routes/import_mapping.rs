@@ -654,6 +654,7 @@ fn example_type_rule(t: &str) -> &'static str {
         "negative" => "type \"negative\": labels MUST be [] and the text must genuinely not belong to any label.",
         "contrastive" => "type \"contrastive\": MUST compare two items with different labels (\"A ... vs B ...\"); labels = the positive side's label set.",
         "relation" => "type \"relation\": use \"relation\": {\"subject\": ..., \"predicate\": ..., \"object\": ...}.",
+        "pair" => "type \"pair\": text compares two items (\"A ... vs B ...\"); labels = the union of both sides' label sets (all ancestors up to the root).",
         _ => "type \"example\": labels = the complete applicable label set (all ancestors up to the root), text taken from or derived from the source.",
     }
 }
@@ -784,12 +785,105 @@ fn salvage_examples(raw: &str) -> Vec<Value> {
 /// targeted retry per type that still yielded zero examples. Rows fit the
 /// context budget → ONE call sees the whole file (large API models); rows
 /// exceed it → map-reduce chunking via chunk_rows, merged + deduped below.
-pub async fn generate_examples(
-    AxumState(state): AxumState<AppState>,
-    AxumPath(source_id): AxumPath<String>,
-    Json(body): Json<GenerateExamplesRequest>,
-) -> Result<Json<Value>, ApiError> {
-    let doc = state.storage.get_source_doc(&source_id)?;
+/// Deterministic plan behind the generate-examples calls: row collection,
+/// context-budget chunking and the per-call prompts. Shared by the real
+/// endpoint and the preview endpoint so the rendered preview can never
+/// drift from what the LLM actually receives.
+struct GenExPlan {
+    provider: crate::providers::Provider,
+    doc_name: String,
+    doc_chars: usize,
+    total_items: usize,
+    all_rows_empty: bool,
+    all_rows: Vec<Value>,
+    include_budget: usize,
+    strategic_excerpt: String,
+    chunks: Vec<(String, usize)>,
+    chunks_total: usize,
+    chunk_sampled: bool,
+    types: Vec<String>,
+    mode: String,
+    expertise: String,
+    labels_line: String,
+    target_count: u32,
+    instruction: String,
+    file_analysis: Option<String>,
+    num_ctx: u32,
+}
+
+impl GenExPlan {
+    fn n_chunks(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// User prompt builder shared by the real calls, the zero-example retry
+    /// and the preview — one implementation, no drift.
+    fn build_user(&self, chunk_text: &str, chunk_rows_n: usize, ci: usize) -> String {
+        let n_chunks = self.n_chunks();
+        let head = if self.all_rows_empty {
+            format!(
+                "Source file: {} ({} chars)\nNot a flat table format. Content excerpt ({} of {} chars, spans head/middle/tail):\n{}",
+                self.doc_name,
+                self.doc_chars,
+                self.include_budget.min(self.doc_chars),
+                self.doc_chars,
+                chunk_text
+            )
+        } else {
+            let note = if n_chunks > 1 {
+                if self.chunk_sampled {
+                    format!(
+                        " — CHUNK {}/{} shown of {} chunks (evenly spaced across the whole file)",
+                        ci + 1,
+                        n_chunks,
+                        self.chunks_total
+                    )
+                } else {
+                    format!(" — chunk {}/{}", ci + 1, n_chunks)
+                }
+            } else {
+                String::new()
+            };
+            format!(
+                "Source file: {} ({} chars){}\n{} of {} items in this chunk:\n{}",
+                self.doc_name, self.doc_chars, note, chunk_rows_n, self.total_items, chunk_text
+            )
+        };
+        let mut u = format!("{head}\n\nAdditional instruction:\n{}", self.instruction);
+        if let Some(fa) = &self.file_analysis {
+            u = append_file_analysis(u, fa);
+        }
+        u
+    }
+
+    /// User prompt for chunk `ci` (real call and preview identical).
+    fn user_prompt(&self, ci: usize) -> String {
+        let (chunk_text, chunk_rows_n) = &self.chunks[ci];
+        self.build_user(chunk_text, *chunk_rows_n, ci)
+    }
+
+    /// System prompt for the call on type `t` (retry flag selects the
+    /// short retry variant).
+    fn system_prompt(&self, t: &str, retry: bool) -> String {
+        gen_ex_system(
+            t,
+            &self.mode,
+            &self.expertise,
+            &self.labels_line,
+            self.target_count,
+            retry,
+        )
+    }
+}
+
+/// Build the deterministic plan for a generate-examples request: collect the
+/// rows, derive the context budget from the provider, chunk when needed.
+fn plan_gen_ex(
+    state: &crate::state::AppState,
+    source_id: &str,
+    body: &GenerateExamplesRequest,
+) -> Result<GenExPlan, ApiError> {
+    let doc = state.storage.get_source_doc(source_id)?;
     let provider = state
         .provider_store
         .get(&body.provider_id)
@@ -817,17 +911,21 @@ pub async fn generate_examples(
     let root: Value = serde_json::from_str(&doc.content).unwrap_or(Value::Null);
     let all_rows = collect_rows(&root);
     let total_items = all_rows.len();
+    let num_ctx = provider.effective_num_ctx();
     let include_budget = cfg
         .sample_char_budget()
-        .max((provider.effective_num_ctx() as f64 * crate::pipeline_config::CHARS_PER_TOKEN * cfg.preprocessing.context_safety_factor * 0.5) as usize);
+        .max((num_ctx as f64 * crate::pipeline_config::CHARS_PER_TOKEN
+            * cfg.preprocessing.context_safety_factor
+            * 0.5) as usize);
     let total_chars: usize = all_rows
         .iter()
         .map(|r| serde_json::to_string(r).map(|s| s.len()).unwrap_or(0))
         .sum();
-    const MAX_CHUNKS: usize = 8;
+    let strategic_excerpt = excerpt_strategic(&doc.content, include_budget);
+    let max_chunks = cfg.examples_max_chunks();
     let (chunks, chunks_total, chunk_sampled) = if all_rows.is_empty() {
         // Not a flat table: strategic excerpt as the single chunk.
-        (vec![(excerpt_strategic(&doc.content, include_budget), 0usize)], 1usize, false)
+        (vec![(strategic_excerpt.clone(), 0usize)], 1usize, false)
     } else if total_chars <= include_budget {
         let lines: Vec<String> = all_rows
             .iter()
@@ -835,43 +933,39 @@ pub async fn generate_examples(
             .collect();
         (vec![(lines.join("\n"), total_items)], 1usize, false)
     } else {
-        chunk_rows(&all_rows, (include_budget * 4 / 5).max(2000), MAX_CHUNKS)
+        chunk_rows(&all_rows, (include_budget * 4 / 5).max(2000), max_chunks)
     };
-    let n_chunks = chunks.len();
-    let build_user = |chunk_text: &str, chunk_rows_n: usize, ci: usize| {
-        let head = if all_rows.is_empty() {
-            format!(
-                "Source file: {} ({} chars)\nNot a flat table format. Content excerpt ({} of {} chars, spans head/middle/tail):\n{}",
-                doc.name,
-                doc.content.chars().count(),
-                include_budget.min(doc.content.chars().count()),
-                doc.content.chars().count(),
-                chunk_text
-            )
-        } else {
-            let note = if n_chunks > 1 {
-                if chunk_sampled {
-                    format!(" — CHUNK {}/{} shown of {} chunks (evenly spaced across the whole file)", ci + 1, n_chunks, chunks_total)
-                } else {
-                    format!(" — chunk {}/{}", ci + 1, n_chunks)
-                }
-            } else {
-                String::new()
-            };
-            format!(
-                "Source file: {} ({} chars){}\n{chunk_rows_n} of {total_items} items in this chunk:\n{chunk_text}",
-                doc.name,
-                doc.content.chars().count(),
-                note
-            )
-        };
-        let mut u = format!("{head}\n\nAdditional instruction:\n{}", body.instruction);
-        if let Some(fa) = &body.file_analysis {
-            u = append_file_analysis(u, fa);
-        }
-        u
-    };
+    Ok(GenExPlan {
+        provider,
+        doc_name: doc.name.clone(),
+        doc_chars: doc.content.chars().count(),
+        total_items,
+        all_rows_empty: all_rows.is_empty(),
+        all_rows,
+        include_budget,
+        strategic_excerpt,
+        chunks,
+        chunks_total,
+        chunk_sampled,
+        types,
+        mode: body.mode.clone(),
+        expertise,
+        labels_line,
+        target_count,
+        instruction: body.instruction.clone(),
+        file_analysis: body.file_analysis.clone(),
+        num_ctx,
+    })
+}
 
+pub async fn generate_examples(
+    AxumState(state): AxumState<AppState>,
+    AxumPath(source_id): AxumPath<String>,
+    Json(body): Json<GenerateExamplesRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let plan = plan_gen_ex(&state, &source_id, &body)?;
+    let provider = plan.provider.clone();
+    let n_chunks = plan.n_chunks();
     let mut all_examples: Vec<Value> = Vec::new();
     let mut systems: Vec<String> = Vec::new();
     let mut raw_calls: Vec<String> = Vec::new();
@@ -880,18 +974,23 @@ pub async fn generate_examples(
 
     // One focused call per enabled example type AND per chunk (per-type
     // batching × chunking); results merge + dedupe below.
-    for (ci, (chunk_text, chunk_rows_n)) in chunks.iter().enumerate() {
-        let user = build_user(chunk_text, *chunk_rows_n, ci);
-        for t in &types {
-            let system = gen_ex_system(t, &body.mode, &expertise, &labels_line, target_count, false);
+    for ci in 0..n_chunks {
+        let user = plan.user_prompt(ci);
+        for t in &plan.types {
+            let system = plan.system_prompt(t, false);
             let messages = vec![
                 json!({ "role": "system", "content": system }),
                 json!({ "role": "user", "content": user }),
             ];
-            let content = crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
+            let content =
+                crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
             let parsed = crate::routes::api::extract_json(&content);
             let mut examples: Vec<Value> = match &parsed {
-                Some(p) => p.get("examples").and_then(|e| e.as_array()).cloned().unwrap_or_default(),
+                Some(p) => p
+                    .get("examples")
+                    .and_then(|e| e.as_array())
+                    .cloned()
+                    .unwrap_or_default(),
                 None => {
                     any_truncated = true;
                     salvage_examples(&content)
@@ -905,7 +1004,9 @@ pub async fn generate_examples(
             }
             let prev = per_type.get(t).and_then(|v| v.as_u64()).unwrap_or(0);
             per_type.insert(t.clone(), json!(prev + examples.len() as u64));
-            systems.push(format!("=== LLM call for type \"{t}\" (chunk {ci}/{n_chunks}) ===\n{system}"));
+            systems.push(format!(
+                "=== LLM call for type \"{t}\" (chunk {ci}/{n_chunks}) ===\n{system}"
+            ));
             raw_calls.push(format!("=== type: {t} · chunk {ci}/{n_chunks} ===\n{content}"));
             all_examples.extend(examples);
         }
@@ -914,40 +1015,48 @@ pub async fn generate_examples(
     // Server-side validation + targeted retry: any enabled type that yielded
     // zero examples gets one short, focused second call over a stratified
     // sample of the whole file.
-    let (retry_rows, retry_included) = sample_rows_for_prompt(&all_rows, include_budget);
+    let (retry_rows, retry_included) = sample_rows_for_prompt(&plan.all_rows, plan.include_budget);
     let retry_user = if retry_rows.is_empty() {
-        build_user(&excerpt_strategic(&doc.content, include_budget), 0, 0)
+        plan.build_user(&plan.strategic_excerpt, 0, 0)
     } else {
         let lines: Vec<String> = retry_rows
             .iter()
             .map(|r| format!("- {}", serde_json::to_string(r).unwrap_or_default()))
             .collect();
         let head = format!(
-            "Source file: {} ({} chars)\n{retry_included} of {total_items} items included (stratified sample across the file):\n{}",
-            doc.name,
-            doc.content.chars().count(),
+            "Source file: {} ({} chars)\n{} of {} items included (stratified sample across the file):\n{}",
+            plan.doc_name,
+            plan.doc_chars,
+            retry_included,
+            plan.total_items,
             lines.join("\n")
         );
-        let mut u = format!("{head}\n\nAdditional instruction:\n{}", body.instruction);
-        if let Some(fa) = &body.file_analysis {
+        let mut u = format!("{head}\n\nAdditional instruction:\n{}", plan.instruction);
+        if let Some(fa) = &plan.file_analysis {
             u = append_file_analysis(u, fa);
         }
         u
     };
-    for t in &types {
+    for t in &plan.types {
         let n = per_type.get(t).and_then(|v| v.as_u64()).unwrap_or(0);
         if n > 0 {
             continue;
         }
-        let system = gen_ex_system(t, &body.mode, &expertise, &labels_line, target_count, true);
+        let system = plan.system_prompt(t, true);
         let messages = vec![
             json!({ "role": "system", "content": system }),
             json!({ "role": "user", "content": retry_user }),
         ];
-        if let Ok(content) = crate::routes::assistant::call_model_once(&state, &provider, &messages).await {
+        if let Ok(content) =
+            crate::routes::assistant::call_model_once(&state, &provider, &messages).await
+        {
             let parsed = crate::routes::api::extract_json(&content);
             let mut examples: Vec<Value> = match &parsed {
-                Some(p) => p.get("examples").and_then(|e| e.as_array()).cloned().unwrap_or_default(),
+                Some(p) => p
+                    .get("examples")
+                    .and_then(|e| e.as_array())
+                    .cloned()
+                    .unwrap_or_default(),
                 None => {
                     any_truncated = true;
                     salvage_examples(&content)
@@ -965,11 +1074,13 @@ pub async fn generate_examples(
         }
     }
 
-    // Dedupe by text content.
+    // Dedupe by (text, type): the same text may legitimately appear under
+    // different example types — only exact duplicates within a type go.
     let mut seen = std::collections::HashSet::new();
     all_examples.retain(|ex| {
-        let key = ex.get("text").and_then(|t| t.as_str()).unwrap_or("");
-        seen.insert(key.to_string())
+        let text = ex.get("text").and_then(|t| t.as_str()).unwrap_or("");
+        let ty = ex.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        seen.insert(format!("{text}\u{1}{ty}"))
     });
 
     let count = all_examples.len();
@@ -986,8 +1097,102 @@ pub async fn generate_examples(
         "examples": all_examples,
         "per_type": Value::Object(per_type),
         "chunks": n_chunks,
-        "chunks_total": chunks_total,
-        "chunk_sampled": chunk_sampled,
+        "chunks_total": plan.chunks_total,
+        "chunk_sampled": plan.chunk_sampled,
+    })))
+}
+
+/// `POST /api/imports/{source_id}/generate-examples/preview` — deterministic
+/// render of the EXACT system/user prompts the generate-examples calls will
+/// send (one system per type × chunk, one user per chunk), plus the
+/// token/call analysis. NO LLM call is made; same plan as the real endpoint.
+pub async fn generate_examples_preview(
+    AxumState(state): AxumState<AppState>,
+    AxumPath(source_id): AxumPath<String>,
+    Json(body): Json<GenerateExamplesRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let plan = plan_gen_ex(&state, &source_id, &body)?;
+    let n_chunks = plan.n_chunks();
+    let n_types = plan.types.len();
+    let cpt = crate::pipeline_config::CHARS_PER_TOKEN as usize;
+    let mut systems: Vec<String> = Vec::new();
+    let mut users: Vec<String> = Vec::new();
+    let mut chunk_stats: Vec<Value> = Vec::new();
+    let mut per_call_max = 0usize;
+    let mut est_total = 0usize;
+    let mut sys_chars = 0usize;
+    let mut sys_est_sum = 0usize;
+    let mut usr_chars = 0usize;
+    let mut usr_est_max = 0usize;
+    let mut usr_est_total = 0usize;
+    for ci in 0..n_chunks {
+        let user = plan.user_prompt(ci);
+        let u_chars = user.chars().count();
+        let u_est = u_chars / cpt + 1;
+        usr_chars += u_chars;
+        usr_est_max = usr_est_max.max(u_est);
+        usr_est_total += u_est * n_types;
+        chunk_stats.push(json!({
+            "i": ci + 1,
+            "rows": plan.chunks[ci].1,
+            "chars": u_chars,
+            "est_tokens": u_est,
+        }));
+        users.push(format!("=== chunk {}/{} ===\n{}", ci + 1, n_chunks, user));
+        for t in &plan.types {
+            let system = plan.system_prompt(t, false);
+            let s_chars = system.chars().count();
+            let s_est = s_chars / cpt + 1;
+            sys_chars += s_chars;
+            sys_est_sum += s_est;
+            let call_est = s_est + u_est;
+            per_call_max = per_call_max.max(call_est);
+            est_total += call_est;
+            systems.push(format!(
+                "=== LLM call for type \"{t}\" (chunk {ci}/{n_chunks}) ===\n{system}"
+            ));
+        }
+    }
+    let calls = n_chunks * n_types;
+    let mut warnings: Vec<String> = Vec::new();
+    if per_call_max > plan.num_ctx as usize {
+        warnings.push(format!(
+            "Largest call ≈{per_call_max} tokens exceeds the provider context window (num_ctx={}).",
+            plan.num_ctx
+        ));
+    }
+    if plan.chunk_sampled {
+        warnings.push(format!(
+            "Only {n_chunks} of {} chunks are shown (evenly spaced) — rows in the hidden chunks never reach the model. Raise examples.max_chunks in config/pipeline.json to see more.",
+            plan.chunks_total
+        ));
+    }
+    let analysis = json!({
+        "applicable": true,
+        "mode": plan.mode,
+        "calls": calls,
+        "chunks": chunk_stats,
+        "chunks_total": plan.chunks_total,
+        "sampled": plan.chunk_sampled,
+        "est_tokens_per_call_max": per_call_max,
+        "est_tokens_total": est_total,
+        "num_ctx": plan.num_ctx,
+        "system": {
+            "chars": sys_chars,
+            "est_tokens": sys_est_sum,
+            "est_tokens_total": sys_est_sum,
+        },
+        "user": {
+            "chars": usr_chars,
+            "est_tokens_per_call_max": usr_est_max,
+            "est_tokens_total": usr_est_total,
+        },
+        "warnings": warnings,
+    });
+    Ok(Json(json!({
+        "system": systems.join("\n\n"),
+        "user": users.join("\n\n"),
+        "analysis": analysis,
     })))
 }
 

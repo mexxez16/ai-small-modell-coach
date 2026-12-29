@@ -536,6 +536,13 @@ pub fn stage_health(stage: &Value) -> Value {
                 }
             }
         }
+        "curation" => {
+            if get_str("generated_examples").trim().is_empty() {
+                ("neutral", "No generated examples saved (section 5.1) — stage imports nothing.".to_string())
+            } else {
+                ("ok", "Generated examples are imported as reviewable items (one per label, status raw).".to_string())
+            }
+        }
         "export" => {
             let has_schema = c
                 .get("target_schema")
@@ -668,6 +675,7 @@ pub async fn execute_data_run(
             "ai_annotate" => self::stage_ai_annotate(
                 &state, &config, &dataset_id,
             ).await,
+            "curation" => self::stage_curation(&state, &config, &dataset_id),
             "export" => self::stage_export(&state, &config, &dataset_id),
             unknown => Err(CoreError::InvalidQuery(format!("unknown stage kind: {unknown}"))),
         };
@@ -986,6 +994,149 @@ fn stage_chunk(
             "lowercase": pp_lower, "redact_pii": pp_pii, "dedup": pp_dedup,
             "min_len": pp_min, "max_len": pp_max,
         }
+    }))
+}
+
+/// Curation stage: imports the examples generated/extracted in section 5.1
+/// (`generated_examples`, a {"examples": [...]} document saved into the stage
+/// config) into the dataset as reviewable items (status raw).
+///
+/// Mapping rules:
+/// - Multi-label examples become ONE ITEM PER LABEL (single-label training
+///   and the review deck stay clean); examples without labels (negatives)
+///   get the configured `negative_label` (default "negative").
+/// - `type` maps onto the item kind (example/negative/contrastive/pair);
+///   a `relation` object {subject,predicate,object} becomes triple fields.
+/// - Re-runs never duplicate: dedupe on (text, label) against the items
+///   already in the dataset.
+fn stage_curation(
+    state: &crate::state::AppState,
+    config: &Value,
+    dataset_id: &str,
+) -> Result<Value, CoreError> {
+    let raw = match config.get("generated_examples") {
+        Some(Value::String(s)) => s.clone(),
+        Some(v @ Value::Object(_)) => v.to_string(),
+        _ => String::new(),
+    };
+    if raw.trim().is_empty() {
+        return Ok(json!({
+            "added": 0, "skipped": 0,
+            "reason": "no generated_examples in the stage config (section 5.1)",
+        }));
+    }
+    let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+        CoreError::InvalidQuery(format!("generated_examples is not valid JSON: {e}"))
+    })?;
+    let examples = parsed
+        .get("examples")
+        .and_then(|e| e.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let negative_label = config
+        .get("negative_label")
+        .and_then(|v| v.as_str())
+        .unwrap_or("negative")
+        .trim()
+        .to_string();
+
+    // Existing (text, label) pairs — re-running the pipeline must not duplicate.
+    let mut seen: std::collections::HashSet<(String, String)> = state
+        .storage
+        .list_data_items(dataset_id, None)?
+        .into_iter()
+        .map(|i| {
+            let text = i.input_fields.text.clone().unwrap_or_else(|| triple_text(&i));
+            (text, i.label.clone())
+        })
+        .collect();
+
+    let mut added = 0usize;
+    let mut skipped = 0usize;
+    let mut per_kind: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for (idx, ex) in examples.iter().enumerate() {
+        let ty = ex.get("type").and_then(|t| t.as_str()).unwrap_or("example");
+        let kind = match ty {
+            "negative" => DataItemKind::Negative,
+            "contrastive" => DataItemKind::Contrastive,
+            "pair" => DataItemKind::Pair,
+            "example" => DataItemKind::Example,
+            other => DataItemKind::Other(other.to_string()),
+        };
+        // Triple relation (pair/relation examples) or plain text.
+        let rel = ex.get("relation");
+        let (input_fields, dedupe_text) = if let Some(rel) = rel.and_then(|r| r.as_object()) {
+            let s = rel.get("subject").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let p = rel.get("predicate").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let o = rel.get("object").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if s.is_empty() && p.is_empty() && o.is_empty() {
+                (InputFields { text: Some(String::new()), ..Default::default() }, String::new())
+            } else {
+                let dt = format!("{s} <SEP> {p} <SEP> {o}");
+                (
+                    InputFields {
+                        subject: Some(s),
+                        predicate: Some(p),
+                        object: Some(o),
+                        ..Default::default()
+                    },
+                    dt,
+                )
+            }
+        } else {
+            let text = ex.get("text").and_then(|t| t.as_str()).unwrap_or("").trim().to_string();
+            (
+                InputFields { text: Some(text.clone()), ..Default::default() },
+                text,
+            )
+        };
+        if dedupe_text.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        let mut labels: Vec<String> = ex
+            .get("labels")
+            .and_then(|l| l.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if labels.is_empty() {
+            labels.push(negative_label.clone());
+        }
+        for label in labels {
+            if !seen.insert((dedupe_text.clone(), label.clone())) {
+                skipped += 1;
+                continue;
+            }
+            let item = DataItem {
+                id: new_id(),
+                dataset_id: dataset_id.to_string(),
+                input_fields: input_fields.clone(),
+                label,
+                kind: kind.clone(),
+                source: format!("generated#{idx}"),
+                status: DataItemStatus::Raw,
+                split: DataSplit::Unassigned,
+                assignee: None,
+                notes: None,
+                updated_at: now(),
+            };
+            state.storage.put_data_item(item)?;
+            added += 1;
+            *per_kind
+                .entry(format!("{kind:?}").to_lowercase())
+                .or_default() += 1;
+        }
+    }
+    Ok(json!({
+        "added": added,
+        "skipped": skipped,
+        "per_kind": per_kind,
+        "source_examples": examples.len(),
     }))
 }
 
@@ -1448,7 +1599,9 @@ fn next_repeat(category_dir: &std::path::Path, prefix: &str) -> usize {
 /// compatible; pair items serialize as subj <SEP> pred <SEP> obj).
 fn bundle_line(item: &DataItem) -> Value {
     let is_pair = matches!(item.kind, DataItemKind::Pair);
-    let text = if is_pair {
+    // Pair items from the curation stage may carry only a plain text (no
+    // subject/predicate/object triple) — fall back to the text field then.
+    let text = if is_pair && item.input_fields.subject.is_some() {
         triple_text(item)
     } else {
         item.input_fields.text.clone().unwrap_or_default()

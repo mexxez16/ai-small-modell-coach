@@ -352,6 +352,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/imports/{source_id}/map-labels", post(routes::import_mapping::map_labels))
         .route("/api/imports/{source_id}/update-proposals", post(routes::import_mapping::update_proposals))
         .route("/api/imports/{source_id}/generate-examples", post(routes::import_mapping::generate_examples))
+        .route("/api/imports/{source_id}/generate-examples/preview", post(routes::import_mapping::generate_examples_preview))
         .route("/api/sources/convert", post(routes::import_mapping::convert_source_file))
         .route(
             "/api/prompts",
@@ -766,6 +767,96 @@ mod tests {
     }
 
 
+
+    #[tokio::test]
+    async fn curation_stage_imports_generated_examples() {
+        let app = build_router(AppState::new(AppConfig {
+            port: None,
+            token: None,
+            web_dist: None,
+            data_dir: Some(test_data_dir("curation")),
+        }));
+        let stages = serde_json::json!([{
+            "kind": "curation",
+            "config": {
+                "generated_examples": serde_json::json!({
+                    "examples": [
+                        {"text": "a laptop", "labels": ["Object", "Entity"], "type": "example"},
+                        {"text": "part_of (relation, not entity)", "labels": [], "type": "negative"},
+                        {"text": "A vs B", "labels": ["Object"], "type": "pair"}
+                    ]
+                }).to_string(),
+            }
+        }]);
+        let create = serde_json::json!({ "name": "curation-test", "stages": stages });
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/data-runs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(create.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(res.status().is_success());
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let run: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let run_id = run["id"].as_str().unwrap().to_string();
+
+        // Execute twice — the second pass must not duplicate anything.
+        for _ in 0..2 {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::post(format!("/api/data-runs/{run_id}/execute"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(res.status().is_success());
+        }
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/data-runs/{run_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let run: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let dataset_id = run["dataset_id"].as_str().unwrap().to_string();
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/datasets/{dataset_id}/items"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let items: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let arr = items.as_array().unwrap();
+        // Multi-label example -> one item per label (2), negative -> default
+        // label (1), pair -> 1 = 4 items, all raw, no duplicates after re-run.
+        assert_eq!(arr.len(), 4, "items: {arr:?}");
+        assert!(arr.iter().all(|i| i["status"].as_str() == Some("raw")));
+        let mut labels: Vec<&str> = arr
+            .iter()
+            .map(|i| i["label"].as_str().unwrap())
+            .collect();
+        labels.sort_unstable();
+        assert_eq!(labels, vec!["Entity", "Object", "Object", "negative"]);
+        let kinds: Vec<&str> = arr.iter().map(|i| i["kind"].as_str().unwrap()).collect();
+        assert!(kinds.contains(&"negative"));
+        assert!(kinds.contains(&"pair"));
+    }
 
     #[tokio::test]
 

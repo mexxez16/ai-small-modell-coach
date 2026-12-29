@@ -48,10 +48,20 @@ pub struct MappingCfg {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ExamplesCfg {
+    /// Max row-chunks per generate-examples run (even-spread cap). Higher
+    /// values let the model see more of large files at the cost of more
+    /// LLM calls (chunks x example types).
+    pub max_chunks: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PipelineConfig {
     pub suggest: SuggestCfg,
     pub preprocessing: PreprocCfg,
     pub mapping: MappingCfg,
+    pub examples: ExamplesCfg,
 }
 
 impl Default for PipelineConfig {
@@ -72,6 +82,7 @@ impl Default for PipelineConfig {
                 excerpt_budget: 60_000,
                 analysis_chunk_chars: 8_000,
             },
+            examples: ExamplesCfg { max_chunks: 8 },
         }
     }
 }
@@ -91,6 +102,12 @@ impl Default for PreprocCfg {
 impl Default for MappingCfg {
     fn default() -> Self {
         PipelineConfig::default().mapping
+    }
+}
+
+impl Default for ExamplesCfg {
+    fn default() -> Self {
+        PipelineConfig::default().examples
     }
 }
 
@@ -128,6 +145,11 @@ impl PipelineConfig {
     /// Max sample values shown per key in the schema-evidence block.
     pub fn schema_sample_cap(&self) -> usize {
         self.suggest.schema_sample_cap.max(1)
+    }
+
+    /// Max row-chunks per generate-examples run (even-spread cap).
+    pub fn examples_max_chunks(&self) -> usize {
+        self.examples.max_chunks.max(1)
     }
 
     /// Char budget for the source text before chunking is recommended.

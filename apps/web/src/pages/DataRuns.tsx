@@ -36,6 +36,7 @@ function ReviewCurationBlock({
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(10);
   const [reviewMode, setReviewMode] = useState<"deck" | "both" | "table">("both");
+  const [statusView, setStatusView] = useState("raw");
 
   if (!hasDataset) {
     return (
@@ -46,9 +47,10 @@ function ReviewCurationBlock({
   }
 
   const raw = runItems.filter((i) => i.status === "raw");
-  const pageCount = Math.max(1, Math.ceil(raw.length / pageSize));
+  const shown = statusView === "raw" ? raw : runItems.filter((i) => i.status === statusView);
+  const pageCount = Math.max(1, Math.ceil(shown.length / pageSize));
   const safePage = Math.min(page, pageCount - 1);
-  const rows = raw.slice(safePage * pageSize, (safePage + 1) * pageSize);
+  const rows = shown.slice(safePage * pageSize, (safePage + 1) * pageSize);
   const labels = [...new Set(raw.map((i) => i.label))];
 
   return (
@@ -57,6 +59,26 @@ function ReviewCurationBlock({
         <span className="stat-label">
           To review: {raw.length} of {runItems.length} items (raw)
         </span>
+        <div className="field-row" style={{ gap: 6, flexWrap: "wrap" }} role="group" aria-label="Status view">
+          {(["raw", "approved", "curated", "rejected"] as const).map((st) => {
+            const n = runItems.filter((i) => i.status === st).length;
+            return (
+              <button
+                key={st}
+                className={`button button-ghost ${statusView === st ? "is-active" : ""}`}
+                disabled={n === 0 && statusView !== st}
+                onClick={() => {
+                  setStatusView(st);
+                  setPage(0);
+                  if (st !== "raw") setReviewMode("table");
+                }}
+                title={`Show items with status "${st}"`}
+              >
+                {n} {st}
+              </button>
+            );
+          })}
+        </div>
         <div className="review-switch" role="group" aria-label="Review mode">
           {(["deck", "both", "table"] as const).map((mode) => (
             <button
@@ -103,7 +125,7 @@ function ReviewCurationBlock({
         </button>
       </div>
 
-      {(reviewMode === "deck" || reviewMode === "both") && (
+      {(reviewMode === "deck" || reviewMode === "both") && statusView === "raw" && (
         <ReviewDeck
           items={raw as never}
           onClose={() => setReviewMode("table")}
@@ -135,20 +157,24 @@ function ReviewCurationBlock({
                 <span className="badge badge-neutral">{item.label}</span>
               </td>
               <td style={{ minWidth: 240 }}>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-                  <button className="button button-success" onClick={() => void onDecide(item.id, "approved")}>
-                    Approve
-                  </button>
-                  <button className="button button-danger" onClick={() => void onDecide(item.id, "rejected")}>
-                    Reject
-                  </button>
-                </div>
+                {statusView === "raw" ? (
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                    <button className="button button-success" onClick={() => void onDecide(item.id, "approved")}>
+                      Approve
+                    </button>
+                    <button className="button button-danger" onClick={() => void onDecide(item.id, "rejected")}>
+                      Reject
+                    </button>
+                  </div>
+                ) : (
+                  <span className={`badge ${itemStatusBadge(statusView)}`}>{statusView}</span>
+                )}
               </td>
             </tr>
           ))}
           {rows.length === 0 && (
             <tr>
-              <td colSpan={3}>No open items.</td>
+              <td colSpan={3}>No items with status &quot;{statusView}&quot;.</td>
             </tr>
           )}
         </tbody>
@@ -157,6 +183,7 @@ function ReviewCurationBlock({
       </div>
       </>
       )}
+      {statusView === "raw" && (
       <div className="config-panel" style={{ marginTop: 14 }}>        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
           <h4 className="panel-title" style={{ margin: 0 }}>Bulk actions per label</h4>
           <button
@@ -186,6 +213,7 @@ function ReviewCurationBlock({
           ))}
         </div>
       </div>
+      )}
     </div>
   );
 }
@@ -690,6 +718,18 @@ function stagesFromConfig(c: RunConfig, mapping?: MappingState): DataRunStage[] 
       },
     });
   }
+  // Curation stage: imports the section-5.1 examples into the dataset on
+  // execute (one item per label, status raw) — only when examples exist.
+  if (c.generatedExamples.trim()) {
+    stages.push({
+      kind: "curation",
+      config: {
+        generated_examples: c.generatedExamples,
+        review_required: c.reviewRequired,
+        review_per_type: c.reviewPerType,
+      },
+    });
+  }
   // Export runs always last; heads follow the chosen example types.
   // Heads merge by name: negative + contrastive share the "relevance" head,
   // so the same head is never emitted twice.
@@ -749,6 +789,8 @@ function configFromStages(stages: DataRunStage[]): RunConfig {
       const review = cfg.review as { required?: boolean; per_type?: boolean } | undefined;
       c.reviewRequired = review?.required ?? true;
       c.reviewPerType = review?.per_type ?? false;
+    } else if (stage.kind === "curation") {
+      c.generatedExamples = String(cfg.generated_examples ?? "");
     } else if (stage.kind === "export") {
       const t = cfg.target_schema as
         | { component?: string; architecture?: string; options?: { mode?: string } }
@@ -1291,6 +1333,26 @@ export default function DataRuns() {
       setGenExBusy(false);
     }
   };
+  // Deterministic live preview of the EXACT prompts the generate-examples
+  // calls will send (one system per type x chunk, one user per chunk) —
+  // same server-side plan as the real call, no LLM involved (like 4.1/4.2).
+  const genExPreview = usePromptPreview({
+    endpoint: cfg.sourceId && cfg.providerId ? `/api/imports/${cfg.sourceId}/generate-examples/preview` : null,
+    buildBody: () => ({
+      provider_id: cfg.providerId,
+      target_component: cfg.targetComponent,
+      multi_label: isMultiLabel(cfg),
+      labels: cfg.aiLabels.split(",").map((s) => s.trim()).filter(Boolean),
+      example_types: cfg.exampleTypes,
+      mode: genExMode,
+      instruction: cfg.labelPrompt,
+      examples_per_label: cfg.examplesPerLabel || undefined,
+      file_analysis: cfg.useFileAnalysis && cfg.fileAnalysis ? cfg.fileAnalysis : undefined,
+    }),
+    analyzeAlways: true,
+    deps: [cfg.sourceId, cfg.providerId, cfg.targetComponent, cfg.targetMode, cfg.aiLabels, cfg.exampleTypes, genExMode, cfg.labelPrompt, cfg.examplesPerLabel, cfg.useFileAnalysis, cfg.fileAnalysis],
+  });
+
   const [labelBusy, setLabelBusy] = useState(false);
   // Deterministischer Vokabular-Check: Ergebnis + Auswahl-Checkboxen.
   const [vocabCheck, setVocabCheck] = useState<VocabCheckResult | null>(null);
@@ -1979,6 +2041,7 @@ export default function DataRuns() {
         if (fileDefaults.chunk_max_calls !== undefined) merged.labelChunkMaxCalls = Number(fileDefaults.chunk_max_calls);
         if (fileDefaults.sample_char_budget !== undefined) merged.labelSampleChars = Number(fileDefaults.sample_char_budget);
         if (fileDefaults.examples_per_label !== undefined) merged.examplesPerLabel = Number(fileDefaults.examples_per_label);
+        if (fileDefaults.generated_examples) merged.generatedExamples = String(fileDefaults.generated_examples);
         if (!detail || !Array.isArray(detail.stages)) {
           setCfg(merged);
         } else {
@@ -2044,6 +2107,7 @@ export default function DataRuns() {
       modelOverride: "processing",
       reviewRequired: "curation",
       reviewPerType: "curation",
+      generatedExamples: "curation",
       useFileAnalysis: "processing",
       examplesPerLabel: "output_settings",
       useFieldMappingInLabels: "processing",
@@ -2075,6 +2139,7 @@ export default function DataRuns() {
     if (key === "modelOverride") snake.model = value;
     if (key === "reviewRequired") snake.review_required = value;
     if (key === "reviewPerType") snake.review_per_type = value;
+    if (key === "generatedExamples") snake.generated_examples = value;
     if (key === "useFileAnalysis") snake.use_file_analysis = value;
     if (key === "useFieldMappingInLabels") snake.use_field_mapping_in_labels = value;
     if (key === "useFieldMapping") snake.use_field_mapping = value;
@@ -4257,25 +4322,51 @@ export default function DataRuns() {
         {genEx && (
           <button
             className="button button-ghost"
-            onClick={() => updateAndPersist("generatedExamples", genEx.raw)}
+            onClick={() => {
+              updateAndPersist("generatedExamples", genEx.raw);
+              setActionNote(`Saved ${genEx.count} raw examples to the curation stage config — imported as reviewable items (one per label, status raw) on the next pipeline run (Save & execute).`);
+            }}
             title="Saves the raw data into the run config (curation stage)"
           >
             Save to run config
           </button>
         )}
       </div>
+      <div style={{ marginTop: 8 }}>
+        <PromptPreviewDetails
+          open={genExPreview.open}
+          onOpenChange={genExPreview.setOpen}
+          analysis={genExPreview.analysis}
+          description="Deterministic render of the exact system/user prompts the next &quot;Generate examples&quot; call will send (one system per example type × chunk, one user per chunk) — via the preview endpoint, no model call. Read-only: the real call renders from the same settings."
+          warning={!cfg.sourceId ? "Select a source in card 1 to render the preview." : !cfg.providerId ? "Select a provider in card 4 to render the preview." : null}
+          loading={genExPreview.loading}
+          hasPreview={genExPreview.preview !== null}
+          systemValue={genExPreview.preview?.system ?? ""}
+          userValue={genExPreview.preview?.user ?? ""}
+          onSystemChange={() => {}}
+          onUserChange={() => {}}
+          readOnly={true}
+          onReset={genExPreview.reset}
+          resetLabel="Reset preview"
+          overrideActive={false}
+        />
+      </div>
       {genEx && (
         <div style={{ marginTop: 8 }}>
           <p className="stat-label" style={{ marginTop: 10, marginBottom: 4 }}>
             <b>Raw response</b> ({genEx.count} examples, editable){genEx.truncated ? " — WARNING: output truncated" : ""}
           </p>
+          <CodeEditor value={genEx.raw} onChange={(v) => setGenEx((p) => (p ? { ...p, raw: v } : p))} rows={10} minHeight={160} />
           {genEx.system && (
-            <details style={{ marginTop: 6 }} open>
-              <summary style={{ cursor: "pointer", fontSize: 12 }}><b>Rendered prompt (system)</b></summary>
-              <CodeEditor value={genEx.system} onChange={() => {}} rows={14} minHeight={200} />
+            <details className="prompt-subcard" style={{ marginTop: 8 }}>
+              <summary>
+                <b className="panel-title prompt-subcard-title">Rendered prompt (system, as sent)</b>
+              </summary>
+              <div className="prompt-subcard-body">
+                <CodeEditor value={genEx.system} onChange={() => {}} rows={14} minHeight={200} readOnly={true} />
+              </div>
             </details>
           )}
-          <CodeEditor value={genEx.raw} onChange={(v) => setGenEx((p) => (p ? { ...p, raw: v } : p))} rows={10} minHeight={160} />
         </div>
       )}
     </div>
