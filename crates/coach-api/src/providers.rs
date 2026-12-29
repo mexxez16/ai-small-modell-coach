@@ -36,6 +36,36 @@ pub struct Provider {
     /// prompt budgets (label-value cap, sample size, chunking threshold).
     #[serde(default = "default_num_ctx")]
     pub num_ctx: u32,
+    /// Per-model context windows in tokens (model id → window). Wins over
+    /// the provider-level num_ctx when the called model is listed — filled
+    /// from the dynamic model list (GET /models, Vibe catalog) or edited
+    /// manually in Settings.
+    #[serde(default)]
+    pub model_contexts: std::collections::BTreeMap<String, u32>,
+    /// When true, the effective num_ctx is sent in the chat request
+    /// (Ollama/llama.cpp `options.num_ctx`). Default false — some servers
+    /// reject unknown request fields.
+    #[serde(default)]
+    pub send_num_ctx: bool,
+    /// Sampling temperature for chat calls (0.2 was previously hardcoded).
+    #[serde(default = "default_temperature")]
+    pub temperature: f32,
+    /// Optional max completion tokens per call.
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    /// Optional nucleus sampling.
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    /// Vibe CLI only: approval policy passed as `--approval-policy`.
+    #[serde(default)]
+    pub approval_policy: Option<String>,
+    /// Vibe CLI only: thinking level passed as `--thinking`.
+    #[serde(default)]
+    pub thinking: Option<String>,
+}
+
+fn default_temperature() -> f32 {
+    0.2
 }
 
 fn default_num_ctx() -> u32 {
@@ -48,6 +78,16 @@ pub fn default_num_ctx_pub() -> u32 {
 }
 
 impl Provider {
+    /// Effective context window for the configured model: the per-model
+    /// entry wins, then the provider-level num_ctx (default 8192).
+    pub fn effective_num_ctx(&self) -> u32 {
+        self.model
+            .as_deref()
+            .and_then(|m| self.model_contexts.get(m))
+            .copied()
+            .unwrap_or(self.num_ctx)
+    }
+
     /// Cleartext-safe view for the REST API.
     pub fn masked(&self) -> Provider {
         let mut out = self.clone();
@@ -176,6 +216,13 @@ pub fn new_provider(
         name,
         kind,
         num_ctx: default_num_ctx(),
+        model_contexts: Default::default(),
+        send_num_ctx: false,
+        temperature: default_temperature(),
+        max_tokens: None,
+        top_p: None,
+        approval_policy: None,
+        thinking: None,
         base_url,
         api_key,
         model,

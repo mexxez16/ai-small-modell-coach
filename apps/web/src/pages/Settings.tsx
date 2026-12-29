@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 
-import { api, Provider, RenderWorker } from "../api/client";
+import { api, Provider, ProviderModel, RenderWorker } from "../api/client";
 import { shortDate, statusBadge } from "../format";
 
 const PROVIDER_PRESETS: Array<{ label: string; kind: Provider["kind"]; base_url: string; model: string }> = [
@@ -11,6 +11,22 @@ const PROVIDER_PRESETS: Array<{ label: string; kind: Provider["kind"]; base_url:
   { label: "Mistral Vibe CLI", kind: "vibe", base_url: "", model: "" },
 ];
 
+/** Parse "model-id = tokens" lines into a map (per-model context windows). */
+function parseContexts(text: string): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const line of text.split("\n")) {
+    const m = line.match(/^\s*([^=]+?)\s*=\s*(\d+)\s*$/);
+    if (m) out[m[1].trim()] = Number(m[2]);
+  }
+  return out;
+}
+
+function formatContexts(map: Record<string, number>): string {
+  return Object.entries(map)
+    .map(([k, v]) => `${k} = ${v}`)
+    .join("\n");
+}
+
 type FormState = {
   id?: string;
   name: string;
@@ -18,6 +34,14 @@ type FormState = {
   base_url: string;
   api_key: string;
   model: string;
+  num_ctx: number;
+  send_num_ctx: boolean;
+  temperature: number;
+  max_tokens: string;
+  top_p: string;
+  model_contexts_text: string;
+  approval_policy: string;
+  thinking: string;
 };
 
 const EMPTY_FORM: FormState = {
@@ -26,6 +50,14 @@ const EMPTY_FORM: FormState = {
   base_url: "https://api.mistral.ai/v1",
   api_key: "",
   model: "mistral-small-latest",
+  num_ctx: 8192,
+  send_num_ctx: false,
+  temperature: 0.2,
+  max_tokens: "",
+  top_p: "",
+  model_contexts_text: "",
+  approval_policy: "",
+  thinking: "",
 };
 
 function ProviderForm({
@@ -39,6 +71,50 @@ function ProviderForm({
 }) {
   const [form, setForm] = useState(initial);
   const set = (patch: Partial<FormState>) => setForm((f) => ({ ...f, ...patch }));
+  const [models, setModels] = useState<ProviderModel[]>([]);
+  const [modelsSource, setModelsSource] = useState("");
+  const [modelsError, setModelsError] = useState<string | null>(null);
+  const [modelsBusy, setModelsBusy] = useState(false);
+
+  const loadModels = async () => {
+    if (!form.id) {
+      setModelsError("Save the provider first, then load its models.");
+      return;
+    }
+    setModelsBusy(true);
+    setModelsError(null);
+    try {
+      const r = await api.listProviderModels(form.id);
+      setModels(r.models);
+      setModelsSource(r.source);
+      // Merge discovered context windows into the per-model editor.
+      const map = parseContexts(form.model_contexts_text);
+      let changed = false;
+      for (const m of r.models) {
+        if (m.num_ctx && map[m.id] !== m.num_ctx) {
+          map[m.id] = m.num_ctx;
+          changed = true;
+        }
+      }
+      if (changed) set({ model_contexts_text: formatContexts(map) });
+    } catch (e) {
+      setModelsError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setModelsBusy(false);
+    }
+  };
+
+  const pickModel = (id: string) => {
+    if (!id) return;
+    const m = models.find((x) => x.id === id);
+    const patch: Partial<FormState> = { model: id };
+    if (m?.num_ctx) {
+      const map = parseContexts(form.model_contexts_text);
+      map[id] = m.num_ctx;
+      patch.model_contexts_text = formatContexts(map);
+    }
+    set(patch);
+  };
 
   const applyPreset = (label: string) => {
     const preset = PROVIDER_PRESETS.find((p) => p.label === label);
@@ -122,14 +198,100 @@ function ProviderForm({
               aria-label="API key"
             />
           </div>
+          <div className="field-row" style={{ flexWrap: "wrap", gap: 10, alignItems: "center" }}>
+            <label style={{ display: "flex", gap: 6, alignItems: "center" }} title="Fallback context window in tokens; per-model entries below win. Drives all prompt budgets and the per-call context display.">
+              <span className="stat-label" style={{ margin: 0 }}>Context window (tokens)</span>
+              <input className="input" type="number" min={1024} step={1024} style={{ width: 110 }}
+                value={form.num_ctx}
+                onChange={(e) => set({ num_ctx: Math.max(1024, Number(e.target.value) || 1024) })} />
+            </label>
+            <label style={{ display: "flex", gap: 6, alignItems: "center" }} title="Send the effective num_ctx as options.num_ctx in the chat request (Ollama/llama.cpp). Leave off for servers that reject unknown fields.">
+              <input type="checkbox" checked={form.send_num_ctx} onChange={(e) => set({ send_num_ctx: e.target.checked })} />
+              <span className="stat-label" style={{ margin: 0 }}>Send num_ctx in request</span>
+            </label>
+            <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <span className="stat-label" style={{ margin: 0 }}>Temperature</span>
+              <input className="input" type="number" min={0} max={2} step={0.1} style={{ width: 80 }}
+                value={form.temperature}
+                onChange={(e) => set({ temperature: Number(e.target.value) || 0 })} />
+            </label>
+            <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <span className="stat-label" style={{ margin: 0 }}>Max tokens</span>
+              <input className="input" type="number" min={1} step={256} style={{ width: 100 }}
+                value={form.max_tokens} placeholder="unset"
+                onChange={(e) => set({ max_tokens: e.target.value })} />
+            </label>
+            <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <span className="stat-label" style={{ margin: 0 }}>Top_p</span>
+              <input className="input" type="number" min={0} max={1} step={0.05} style={{ width: 80 }}
+                value={form.top_p} placeholder="unset"
+                onChange={(e) => set({ top_p: e.target.value })} />
+            </label>
+          </div>
+          <div className="field-row">
+            <label style={{ display: "flex", gap: 6, alignItems: "flex-start", flex: 1 }} title="One 'model-id = tokens' per line. Wins over the fallback context window for that model. Filled automatically by 'Load models' when the endpoint reports windows.">
+              <span className="stat-label" style={{ margin: 0, paddingTop: 6 }}>Per-model context windows</span>
+              <textarea className="input" rows={3} style={{ flex: 1, fontFamily: "var(--font-mono)", fontSize: 12 }}
+                placeholder={"mistral-large-latest = 128000\nllama3.1 = 131072"}
+                value={form.model_contexts_text}
+                onChange={(e) => set({ model_contexts_text: e.target.value })} />
+            </label>
+          </div>
         </>
       )}
       {form.kind === "vibe" && (
-        <p className="stat-label">
-          Spawns the <code>vibe</code> CLI in a workspace-scoped PTY. The binary
-          must be on PATH or set via <code>COACH_VIBE_BIN</code>.
-        </p>
+        <>
+          <p className="stat-label">
+            Spawns the <code>vibe</code> CLI in a workspace-scoped PTY. The binary
+            must be on PATH or set via <code>COACH_VIBE_BIN</code>. Model, approval
+            policy and thinking are passed as <code>--model</code> / <code>--approval-policy</code> / <code>--thinking</code>;
+            system prompts go via <code>--system-prompt-file</code>.
+          </p>
+          <div className="field-row" style={{ flexWrap: "wrap", gap: 10, alignItems: "center" }}>
+            <input className="text-input" style={{ flex: 1, fontFamily: "var(--font-mono)", minWidth: 220 }}
+              placeholder="Model alias (empty = Vibe active_model)" value={form.model}
+              onChange={(e) => set({ model: e.target.value })} aria-label="Vibe model" />
+            <select className="select" value={form.approval_policy}
+              onChange={(e) => set({ approval_policy: e.target.value })} aria-label="Approval policy">
+              <option value="">Approval: CLI default</option>
+              <option value="ask">ask</option>
+              <option value="accept-edits">accept-edits</option>
+              <option value="smart-approve">smart-approve</option>
+              <option value="auto-approve">auto-approve</option>
+            </select>
+            <select className="select" value={form.thinking}
+              onChange={(e) => set({ thinking: e.target.value })} aria-label="Thinking level">
+              <option value="">Thinking: CLI default</option>
+              <option value="off">off</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
+              <option value="max">max</option>
+            </select>
+          </div>
+        </>
       )}
+      <div className="field-row" style={{ flexWrap: "wrap", gap: 10, alignItems: "center" }}>
+        <button className="button button-ghost" onClick={() => void loadModels()} disabled={modelsBusy}>
+          {modelsBusy ? "Loading…" : "Load models"}
+        </button>
+        {models.length > 0 && (
+          <select className="select" value="" onChange={(e) => pickModel(e.target.value)} aria-label="Discovered models">
+            <option value="" disabled>
+              {models.length} models ({modelsSource}) — pick to set
+            </option>
+            {models.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.label}{m.num_ctx ? ` · ctx ${m.num_ctx.toLocaleString()}` : ""}
+              </option>
+            ))}
+          </select>
+        )}
+        {modelsError && (
+          <span className="stat-label" style={{ color: "var(--color-danger)" }}>{modelsError}</span>
+        )}
+      </div>
       <div className="field-row">
         <button className="button button-primary" onClick={() => void onSave(form)}>
           Save
@@ -180,6 +342,14 @@ export default function Settings() {
         base_url: form.base_url.trim() || undefined,
         api_key: form.api_key || undefined,
         model: form.model.trim() || undefined,
+        num_ctx: form.num_ctx,
+        model_contexts: parseContexts(form.model_contexts_text),
+        send_num_ctx: form.send_num_ctx,
+        temperature: form.temperature,
+        max_tokens: form.max_tokens.trim() ? Number(form.max_tokens) : null,
+        top_p: form.top_p.trim() ? Number(form.top_p) : null,
+        approval_policy: form.approval_policy || null,
+        thinking: form.thinking || null,
       });
       setEditing(null);
       await refresh();
@@ -298,6 +468,14 @@ export default function Settings() {
                         base_url: provider.base_url ?? "",
                         api_key: "",
                         model: provider.model ?? "",
+                        num_ctx: provider.num_ctx ?? 8192,
+                        send_num_ctx: provider.send_num_ctx ?? false,
+                        temperature: provider.temperature ?? 0.2,
+                        max_tokens: provider.max_tokens?.toString() ?? "",
+                        top_p: provider.top_p?.toString() ?? "",
+                        model_contexts_text: formatContexts(provider.model_contexts ?? {}),
+                        approval_policy: provider.approval_policy ?? "",
+                        thinking: provider.thinking ?? "",
                       })
                     }
                   >

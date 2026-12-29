@@ -817,22 +817,54 @@ async fn run_turn(
 /// backend model actually answers.
 async fn call_vibe_once(
     state: &AppState,
+    provider: &crate::providers::Provider,
     messages: &[Value],
 ) -> Result<String, ApiError> {
+    // System messages go to --system-prompt-file (vibe headless flag); the
+    // rest is flattened into the -p transcript as before.
     let mut transcript = String::new();
+    let mut system_text = String::new();
     for message in messages {
         let role = message["role"].as_str().unwrap_or("user");
         let content = message["content"].as_str().unwrap_or("");
-        transcript.push_str(&format!("{}: {}\n\n", role, content));
+        if role == "system" {
+            if !system_text.is_empty() {
+                system_text.push_str("\n\n");
+            }
+            system_text.push_str(content);
+        } else {
+            transcript.push_str(&format!("{role}: {content}\n\n"));
+        }
     }
     let dir = state.workspace_dir.clone();
-    let inner = vec![
+    let mut inner = vec![
         state.vibe_bin(),
         "-p".to_string(),
         transcript,
         "--output".to_string(),
         "text".to_string(),
     ];
+    if let Some(m) = provider.model.as_deref().filter(|s| !s.is_empty()) {
+        inner.push("--model".to_string());
+        inner.push(m.to_string());
+    }
+    if let Some(p) = provider.approval_policy.as_deref().filter(|s| !s.is_empty()) {
+        inner.push("--approval-policy".to_string());
+        inner.push(p.to_string());
+    }
+    if let Some(t) = provider.thinking.as_deref().filter(|s| !s.is_empty()) {
+        inner.push("--thinking".to_string());
+        inner.push(t.to_string());
+    }
+    let mut sys_file: Option<std::path::PathBuf> = None;
+    if !system_text.is_empty() {
+        let path = std::env::temp_dir().join(format!("coach-vibe-system-{}.md", coach_core::model::new_id()));
+        if std::fs::write(&path, &system_text).is_ok() {
+            inner.push("--system-prompt-file".to_string());
+            inner.push(path.display().to_string());
+            sys_file = Some(path);
+        }
+    }
     // Sandbox gate: only local agent-CLI providers (kind vibe today) AND only
     // when the box sandbox resolved to mode "on". HTTP providers never reach
     // this function sandboxed — they are plain HTTP calls with no local exec.
@@ -871,6 +903,9 @@ async fn call_vibe_once(
         }
         Err(e) => return Err(ApiError(coach_core::CoreError::Io(e))),
     };
+    if let Some(p) = &sys_file {
+        let _ = std::fs::remove_file(p);
+    }
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(ApiError(coach_core::CoreError::InvalidQuery(format!(
@@ -882,30 +917,80 @@ async fn call_vibe_once(
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// One non-streaming chat completion against the given provider.
-pub(crate) async fn call_model_once(
+/// Token usage as reported by the provider (absent when it does not report).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ModelUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
+/// One chat reply: content plus usage when the provider reports it.
+pub(crate) struct ModelReply {
+    pub content: String,
+    pub usage: Option<ModelUsage>,
+}
+
+/// API-key protection (same rule as Overgraph UI): a bearer key only goes to
+/// https:// or loopback hosts.
+fn base_allows_key(base: &str) -> bool {
+    let b = base.trim();
+    if b.starts_with("https://") {
+        return true;
+    }
+    let after = b.split_once("://").map(|(_, r)| r).unwrap_or(b);
+    let host = if let Some(rest) = after.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        after.split(['/', ':']).next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// One non-streaming chat completion against the given provider. Sampling
+/// parameters come from the provider profile; the effective num_ctx is sent
+/// as `options.num_ctx` when the provider opted in (Ollama/llama.cpp).
+pub(crate) async fn call_model_once_full(
     state: &AppState,
     provider: &crate::providers::Provider,
     messages: &[Value],
-) -> Result<String, ApiError> {
+) -> Result<ModelReply, ApiError> {
     if provider.kind == ProviderKind::Vibe {
-        return call_vibe_once(state, messages).await;
+        return call_vibe_once(state, provider, messages)
+            .await
+            .map(|content| ModelReply { content, usage: None });
     }
     let base = provider
         .base_url
         .clone()
         .unwrap_or_else(|| "https://api.mistral.ai/v1".into());
+    if let Some(key) = provider.api_key.as_deref() {
+        if !key.is_empty() && !key.ends_with('…') && !base_allows_key(&base) {
+            return Err(ApiError(coach_core::CoreError::InvalidQuery(format!(
+                "refusing to send the API key to a non-https, non-localhost base_url: {base}"
+            ))));
+        }
+    }
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
     let model = provider
         .model
         .clone()
         .unwrap_or_else(|| "mistral-small-latest".into());
-    let payload = json!({
+    let mut payload = json!({
         "model": model,
         "messages": messages,
         "stream": false,
-        "temperature": 0.2,
+        "temperature": provider.temperature,
     });
+    if let Some(mt) = provider.max_tokens {
+        payload["max_tokens"] = json!(mt);
+    }
+    if let Some(tp) = provider.top_p {
+        payload["top_p"] = json!(tp);
+    }
+    if provider.send_num_ctx {
+        payload["options"] = json!({ "num_ctx": provider.effective_num_ctx() });
+    }
     let mut request = state.http_client.post(&url).json(&payload);
     if let Some(key) = provider.api_key.as_deref() {
         if !key.is_empty() && !key.ends_with('…') {
@@ -934,10 +1019,25 @@ pub(crate) async fn call_model_once(
             "provider returned invalid JSON: {e}"
         )))
     })?;
-    Ok(value["choices"][0]["message"]["content"]
+    let content = value["choices"][0]["message"]["content"]
         .as_str()
         .unwrap_or("")
-        .to_string())
+        .to_string();
+    let usage = value.get("usage").map(|u| ModelUsage {
+        prompt_tokens: u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+        completion_tokens: u.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+        total_tokens: u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+    });
+    Ok(ModelReply { content, usage })
+}
+
+/// Compat wrapper: content only, for callers that do not need usage.
+pub(crate) async fn call_model_once(
+    state: &AppState,
+    provider: &crate::providers::Provider,
+    messages: &[Value],
+) -> Result<String, ApiError> {
+    Ok(call_model_once_full(state, provider, messages).await?.content)
 }
 
 fn new_proposal(kind: &str, step: Option<String>, payload: &Value) -> Proposal {

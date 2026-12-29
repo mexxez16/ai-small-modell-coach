@@ -48,7 +48,17 @@ export type Provider = {
   base_url?: string | null;
   api_key?: string | null; // masked in list responses
   model?: string | null;
+  num_ctx?: number;
+  model_contexts?: Record<string, number>;
+  send_num_ctx?: boolean;
+  temperature?: number;
+  max_tokens?: number | null;
+  top_p?: number | null;
+  approval_policy?: string | null;
+  thinking?: string | null;
 };
+
+export type ProviderModel = { id: string; label: string; num_ctx: number | null };
 
 export type VisualizeRequest = {
   worker_id?: string;
@@ -266,6 +276,11 @@ export const api = {
       "POST",
       `/api/settings/providers/${id}/test`,
       {},
+    ),
+  listProviderModels: (id: string) =>
+    request<{ models: ProviderModel[]; source: string; active_model?: string | null }>(
+      "GET",
+      `/api/settings/providers/${id}/models`,
     ),
   getVibeSettings: () =>
     request<{ config_path: string; config_exists: boolean; active_model: string | null }>(

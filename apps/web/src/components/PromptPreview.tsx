@@ -14,6 +14,7 @@ export type PromptAnalysis = {
   sampled: boolean;
   est_tokens_per_call_max: number;
   est_tokens_total: number;
+  num_ctx?: number;
   system?: { chars?: number; est_tokens: number; est_tokens_total: number };
   user?: {
     chars?: number;
@@ -212,6 +213,16 @@ export function PromptAnalysisTable({ analysis }: { analysis: PromptAnalysis }) 
           <td>Tokens per call (max)</td>
           <td colSpan={2}>≈<b>{analysis.est_tokens_per_call_max}</b></td>
         </tr>
+        {analysis.num_ctx !== undefined && (
+          <tr>
+            <td>Context window (per call)</td>
+            <td colSpan={2}>
+              <b>{analysis.num_ctx.toLocaleString()}</b> tokens · used ≈
+              {Math.round((analysis.est_tokens_per_call_max / analysis.num_ctx) * 100)}% · available ≈
+              <b>{Math.max(0, analysis.num_ctx - analysis.est_tokens_per_call_max).toLocaleString()}</b>
+            </td>
+          </tr>
+        )}
         <tr>
           <td>Total all calls</td>
           <td colSpan={2}>≈<b>{analysis.est_tokens_total}</b></td>
@@ -267,6 +278,9 @@ export function PromptAnalysisLine({ analysis }: { analysis: PromptAnalysis }) {
           : ""}
         {" · "}≈<b>{analysis.est_tokens_per_call_max}</b> tokens/call · ≈
         <b>{analysis.est_tokens_total}</b> total
+        {analysis.num_ctx !== undefined && (
+          <> · window <b>{analysis.num_ctx.toLocaleString()}</b> ({Math.round((analysis.est_tokens_per_call_max / analysis.num_ctx) * 100)}% used)</>
+        )}
       </div>
       {!analysis.applicable && (
         <div style={{ color: "var(--color-warning)" }}>

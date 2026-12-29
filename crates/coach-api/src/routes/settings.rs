@@ -26,6 +26,24 @@ pub struct UpsertProvider {
     /// Optional context window in tokens; defaults to 8192 when absent.
     #[serde(default)]
     pub num_ctx: Option<u32>,
+    /// Per-model context windows (model id → tokens).
+    #[serde(default)]
+    pub model_contexts: Option<std::collections::BTreeMap<String, u32>>,
+    /// Send the effective num_ctx in the chat request (Ollama options.num_ctx).
+    #[serde(default)]
+    pub send_num_ctx: Option<bool>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    /// Vibe CLI: --approval-policy (empty clears).
+    #[serde(default)]
+    pub approval_policy: Option<String>,
+    /// Vibe CLI: --thinking (empty clears).
+    #[serde(default)]
+    pub thinking: Option<String>,
 }
 
 pub async fn list_providers(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -60,6 +78,19 @@ pub async fn upsert_provider(
             if let Some(n) = body.num_ctx {
                 existing.num_ctx = n;
             }
+            if let Some(mc) = body.model_contexts {
+                existing.model_contexts = mc;
+            }
+            if let Some(f) = body.send_num_ctx {
+                existing.send_num_ctx = f;
+            }
+            if let Some(t) = body.temperature {
+                existing.temperature = t;
+            }
+            existing.max_tokens = body.max_tokens;
+            existing.top_p = body.top_p;
+            existing.approval_policy = body.approval_policy.clone().filter(|s| !s.is_empty());
+            existing.thinking = body.thinking.clone().filter(|s| !s.is_empty());
             existing
         }
         _ => {
@@ -67,6 +98,19 @@ pub async fn upsert_provider(
             if let Some(n) = body.num_ctx {
                 p.num_ctx = n;
             }
+            if let Some(mc) = body.model_contexts {
+                p.model_contexts = mc;
+            }
+            if let Some(f) = body.send_num_ctx {
+                p.send_num_ctx = f;
+            }
+            if let Some(t) = body.temperature {
+                p.temperature = t;
+            }
+            p.max_tokens = body.max_tokens;
+            p.top_p = body.top_p;
+            p.approval_policy = body.approval_policy.clone().filter(|s| !s.is_empty());
+            p.thinking = body.thinking.clone().filter(|s| !s.is_empty());
             p
         }
     };
@@ -146,6 +190,164 @@ pub async fn test_provider(
                     "detail": "timeout after 10s",
                 }))),
             }
+        }
+    }
+}
+
+/// `GET /api/settings/providers/{id}/models` — dynamic model list.
+///
+/// OpenAI-compatible: `GET {base_url}/models` (OpenAI `data[].id` and Ollama
+/// `models[].name` shapes); Ollama context windows best-effort via the native
+/// `POST /api/show` (`parameters` string contains `num_ctx N`).
+/// Vibe: `$VIBE_HOME/model_catalog_cache.json` — catalog format adapted from
+/// Overgraph UI `src/assistant.rs::parse_catalog`; `max_context_length` per
+/// model becomes the dynamic context window when present.
+pub async fn list_provider_models(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let provider = state
+        .provider_store
+        .get(&id)
+        .ok_or(coach_core::CoreError::NotFound(format!("provider {id}")))?;
+    match &provider.kind {
+        ProviderKind::Vibe => {
+            let home = std::env::var("VIBE_HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| {
+                    std::env::var("HOME")
+                        .map(|h| std::path::PathBuf::from(h).join(".vibe"))
+                        .unwrap_or_else(|_| std::path::PathBuf::from(".vibe"))
+                });
+            let text = std::fs::read_to_string(home.join("model_catalog_cache.json")).unwrap_or_default();
+            let mut models: Vec<serde_json::Value> = Vec::new();
+            if let Ok(root) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(entries) = root.as_object() {
+                    for (_, entry) in entries {
+                        let Some(list) = entry
+                            .get("payload")
+                            .and_then(|p| p.get("models"))
+                            .and_then(|m| m.as_array())
+                        else {
+                            continue;
+                        };
+                        for m in list {
+                            let Some(mid) = m.get("id").and_then(|v| v.as_str()) else {
+                                continue;
+                            };
+                            if mid.is_empty() {
+                                continue;
+                            }
+                            let label = m.get("label").and_then(|v| v.as_str()).unwrap_or(mid);
+                            let num_ctx = m
+                                .get("max_context_length")
+                                .and_then(|v| v.as_u64())
+                                .map(|n| n as u32);
+                            models.push(serde_json::json!({
+                                "id": mid,
+                                "label": label,
+                                "num_ctx": num_ctx,
+                            }));
+                        }
+                    }
+                }
+            }
+            models.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+            models.dedup_by(|a, b| a["id"].as_str() == b["id"].as_str());
+            let active = vibe_config_path().as_ref().and_then(|p| read_vibe_active_model(p));
+            Ok(Json(serde_json::json!({
+                "models": models,
+                "source": "vibe_catalog",
+                "active_model": active,
+            })))
+        }
+        ProviderKind::OpenAiCompatible => {
+            let base = provider
+                .base_url
+                .clone()
+                .unwrap_or_else(|| "https://api.mistral.ai/v1".into());
+            let url = format!("{}/models", base.trim_end_matches('/'));
+            let mut request = state.http_client.get(&url);
+            if let Some(key) = provider.api_key.as_deref() {
+                if !key.is_empty() && !key.ends_with('…') {
+                    request = request.bearer_auth(key);
+                }
+            }
+            let response = tokio::time::timeout(std::time::Duration::from_secs(15), request.send()).await;
+            let response = match response {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    return Err(coach_core::CoreError::InvalidQuery(format!("GET {url} failed: {e}")).into())
+                }
+                Err(_) => {
+                    return Err(coach_core::CoreError::InvalidQuery(format!("GET {url} timed out after 15s")).into())
+                }
+            };
+            if !response.status().is_success() {
+                let status = response.status();
+                return Err(coach_core::CoreError::InvalidQuery(format!("GET {url} -> {status}")).into());
+            }
+            let value: serde_json::Value = response.json().await.map_err(|e| {
+                coach_core::CoreError::InvalidQuery(format!("invalid JSON from {url}: {e}"))
+            })?;
+            // OpenAI shape: {"data": [{"id": ...}]}; Ollama shape: {"models": [{"name": ...}]}.
+            let mut ids: Vec<String> = Vec::new();
+            if let Some(data) = value.get("data").and_then(|d| d.as_array()) {
+                for m in data {
+                    if let Some(mid) = m.get("id").and_then(|v| v.as_str()) {
+                        ids.push(mid.to_string());
+                    }
+                }
+            } else if let Some(list) = value.get("models").and_then(|d| d.as_array()) {
+                for m in list {
+                    if let Some(mid) = m
+                        .get("name")
+                        .or_else(|| m.get("model"))
+                        .and_then(|v| v.as_str())
+                    {
+                        ids.push(mid.to_string());
+                    }
+                }
+            }
+            ids.sort();
+            ids.dedup();
+            // Ollama best-effort context windows via the native /api/show.
+            let is_ollama = base.contains(":11434");
+            let native = base.trim_end_matches('/').trim_end_matches("/v1").to_string();
+            let mut models: Vec<serde_json::Value> = Vec::new();
+            for mid in ids.iter().take(25) {
+                let mut num_ctx: Option<u32> = None;
+                if is_ollama {
+                    let show = state
+                        .http_client
+                        .post(format!("{native}/api/show"))
+                        .json(&serde_json::json!({"name": mid}));
+                    if let Ok(Ok(resp)) =
+                        tokio::time::timeout(std::time::Duration::from_secs(4), show.send()).await
+                    {
+                        if let Ok(v) = resp.json::<serde_json::Value>().await {
+                            if let Some(params) = v.get("parameters").and_then(|p| p.as_str()) {
+                                for line in params.lines() {
+                                    let mut it = line.split_whitespace();
+                                    if it.next() == Some("num_ctx") {
+                                        num_ctx = it.next().and_then(|n| n.parse::<u32>().ok());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                models.push(serde_json::json!({
+                    "id": mid,
+                    "label": mid,
+                    "num_ctx": num_ctx,
+                }));
+            }
+            Ok(Json(serde_json::json!({
+                "models": models,
+                "source": if is_ollama { "ollama_models+show" } else { "openai_models" },
+            })))
         }
     }
 }

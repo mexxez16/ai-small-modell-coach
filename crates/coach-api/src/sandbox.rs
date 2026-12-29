@@ -241,6 +241,13 @@ mod tests {
             api_key: None,
             model: None,
             num_ctx: 8192,
+            model_contexts: Default::default(),
+            send_num_ctx: false,
+            temperature: 0.2,
+            max_tokens: None,
+            top_p: None,
+            approval_policy: None,
+            thinking: None,
         };
         let hosts = provider_hosts(&[
             mk(Some("https://api.mistral.ai/v1")),

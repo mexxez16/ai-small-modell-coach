@@ -1103,8 +1103,10 @@ export default function DataRuns() {
   } | null>(null);
   useEffect(() => {
     if (!cfg.sourceId) { setFileStats(null); return; }
-    const prov = providers.find((p) => p.id === cfg.providerId) as { num_ctx?: number } | undefined;
-    const numCtx = prov?.num_ctx ?? 8192;
+    const prov = providers.find((p) => p.id === cfg.providerId) as
+      | { num_ctx?: number; model?: string | null; model_contexts?: Record<string, number> }
+      | undefined;
+    const numCtx = (prov?.model && prov.model_contexts?.[prov.model]) || prov?.num_ctx || 8192;
     fetch(`/api/imports/${cfg.sourceId}/file-stats?num_ctx=${numCtx}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => setFileStats(d))
@@ -1457,7 +1459,10 @@ export default function DataRuns() {
       const chunkInfo = Number(data.chunks_total) > 1
         ? ` · ${data.calls_made ?? data.calls} calls over ${data.chunks_total} chunks${data.chunks_sampled ? " (spread-capped)" : ""}${Number(data.chunks_failed) > 0 ? ` · ${data.chunks_failed} failed` : ""}`
         : "";
-      setActionNote(`Label suggestions loaded (${data.labels?.length ?? 0} proposal(s), ${data.sampled_rows ?? 0} sample rows)${chunkInfo}`);
+      const usageInfo = data.usage && typeof data.usage === "object"
+        ? ` · usage: ${Number(data.usage.prompt_tokens ?? 0).toLocaleString()} prompt + ${Number(data.usage.completion_tokens ?? 0).toLocaleString()} completion tokens over ${data.usage.calls ?? 0} call(s)`
+        : "";
+      setActionNote(`Label suggestions loaded (${data.labels?.length ?? 0} proposal(s), ${data.sampled_rows ?? 0} sample rows)${chunkInfo}${usageInfo}`);
       // Auto-check: validate suggestions against the source vocabulary immediately.
       void runVocabCheck((Array.isArray(data.labels) ? data.labels : []).map((p: { label: string }) => p.label));
     } catch (e) {

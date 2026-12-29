@@ -395,6 +395,10 @@ fn build_router(state: AppState) -> Router {
         .route("/api/settings/providers/{id}", delete(routes::settings::delete_provider))
 
         .route("/api/settings/providers/{id}/test", post(routes::settings::test_provider))
+        .route(
+            "/api/settings/providers/{id}/models",
+            get(routes::settings::list_provider_models),
+        )
 
         .route("/api/settings/vibe", get(routes::settings::get_vibe_settings).put(routes::settings::set_vibe_model))
 

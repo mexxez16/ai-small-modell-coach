@@ -819,7 +819,7 @@ pub async fn generate_examples(
     let total_items = all_rows.len();
     let include_budget = cfg
         .sample_char_budget()
-        .max((provider.num_ctx as f64 * crate::pipeline_config::CHARS_PER_TOKEN * cfg.preprocessing.context_safety_factor * 0.5) as usize);
+        .max((provider.effective_num_ctx() as f64 * crate::pipeline_config::CHARS_PER_TOKEN * cfg.preprocessing.context_safety_factor * 0.5) as usize);
     let total_chars: usize = all_rows
         .iter()
         .map(|r| serde_json::to_string(r).map(|s| s.len()).unwrap_or(0))
@@ -1806,7 +1806,7 @@ pub async fn suggest_labels_preview(
     let num_ctx = state
         .provider_store
         .get(&body.provider_id)
-        .map(|p| p.num_ctx)
+        .map(|p| p.effective_num_ctx())
         .unwrap_or(8192);
     let prompt = build_suggest_prompt(&state, &source_id, &body, num_ctx)?;
     let pcfg = crate::pipeline_config::PipelineConfig::load(&state.data_dir);
@@ -1862,6 +1862,7 @@ pub async fn suggest_labels_preview(
         .to_json()
     };
     analysis["mode"] = json!(mode);
+    analysis["num_ctx"] = json!(num_ctx);
     Ok(Json(json!({
         "system": prompt.system,
         "user": prompt.user,
@@ -1884,13 +1885,26 @@ pub async fn suggest_labels(
 ) -> Result<Json<Value>, ApiError> {
     use crate::routes::api::{extract_json, truncate_text};
 
+    fn add_usage(
+        total: &mut crate::routes::assistant::ModelUsage,
+        calls: &mut usize,
+        u: Option<crate::routes::assistant::ModelUsage>,
+    ) {
+        if let Some(u) = u {
+            total.prompt_tokens += u.prompt_tokens;
+            total.completion_tokens += u.completion_tokens;
+            total.total_tokens += u.total_tokens;
+            *calls += 1;
+        }
+    }
+
     let provider = state
         .provider_store
         .get(&body.provider_id)
         .ok_or_else(|| {
             coach_core::CoreError::InvalidQuery(format!("unknown provider {}", body.provider_id))
         })?;
-    let prompt = build_suggest_prompt(&state, &source_id, &body, provider.num_ctx)?;
+    let prompt = build_suggest_prompt(&state, &source_id, &body, provider.effective_num_ctx())?;
     // Edited prompts from the live preview (4.2) win over the generated ones.
     let system = body
         .system_override
@@ -1930,6 +1944,8 @@ pub async fn suggest_labels(
     let mut chunks_total = 0usize;
     let mut chunks_sampled = false;
     let mut chunks_failed = 0usize;
+    let mut usage = crate::routes::assistant::ModelUsage::default();
+    let mut usage_calls = 0usize;
 
     if !chunked {
         // ---- Legacy path (mode "off"): behavior identical to before
@@ -1940,7 +1956,9 @@ pub async fn suggest_labels(
         ];
         for _ in 0..calls {
             calls_made += 1;
-            content = crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
+            let reply = crate::routes::assistant::call_model_once_full(&state, &provider, &messages).await?;
+            add_usage(&mut usage, &mut usage_calls, reply.usage);
+            content = reply.content;
             if let Some(parsed) = extract_json(&content) {
                 all_labels.push(normalize_label_proposals(&parsed));
             }
@@ -1953,7 +1971,7 @@ pub async fn suggest_labels(
             prompt.system_chars,
             chunk_tokens,
             chunk_max_calls,
-            provider.num_ctx,
+            provider.effective_num_ctx(),
             body.self_consistency,
         );
         chunks_total = plan.chunks_total;
@@ -1966,7 +1984,9 @@ pub async fn suggest_labels(
             ];
             for _ in 0..calls {
                 calls_made += 1;
-                content = crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
+                let reply = crate::routes::assistant::call_model_once_full(&state, &provider, &messages).await?;
+                add_usage(&mut usage, &mut usage_calls, reply.usage);
+                content = reply.content;
                 if let Some(parsed) = extract_json(&content) {
                     all_labels.push(normalize_label_proposals(&parsed));
                 }
@@ -1993,9 +2013,10 @@ pub async fn suggest_labels(
                 let mut chunk_sets: Vec<Vec<Value>> = Vec::new();
                 for _ in 0..calls {
                     calls_made += 1;
-                    match crate::routes::assistant::call_model_once(&state, &provider, &messages).await {
-                        Ok(c) => {
-                            content = c;
+                    match crate::routes::assistant::call_model_once_full(&state, &provider, &messages).await {
+                        Ok(reply) => {
+                            add_usage(&mut usage, &mut usage_calls, reply.usage);
+                            content = reply.content;
                             match extract_json(&content) {
                                 Some(parsed) => chunk_sets.push(normalize_label_proposals(&parsed)),
                                 None => chunks_failed += 1,
@@ -2060,11 +2081,14 @@ pub async fn suggest_labels(
                 ];
                 // Best-effort: failed batches are counted and reported in the
                 // response instead of being swallowed silently.
-                match crate::routes::assistant::call_model_once(&state, &provider, &bmessages).await {
-                    Ok(bcontent) => match extract_json(&bcontent) {
-                        Some(parsed) => batch_labels.extend(normalize_label_proposals(&parsed)),
-                        None => batches_failed += 1,
-                    },
+                match crate::routes::assistant::call_model_once_full(&state, &provider, &bmessages).await {
+                    Ok(reply) => {
+                        add_usage(&mut usage, &mut usage_calls, reply.usage);
+                        match extract_json(&reply.content) {
+                            Some(parsed) => batch_labels.extend(normalize_label_proposals(&parsed)),
+                            None => batches_failed += 1,
+                        }
+                    }
                     Err(_) => batches_failed += 1,
                 }
             }
@@ -2101,6 +2125,16 @@ pub async fn suggest_labels(
         "sampled_rows": sampled_rows,
         "total_rows": total_rows,
         "provider": provider.name,
+        "usage": if usage_calls > 0 {
+            json!({
+                "calls": usage_calls,
+                "prompt_tokens": usage.prompt_tokens,
+                "completion_tokens": usage.completion_tokens,
+                "total_tokens": usage.total_tokens,
+            })
+        } else {
+            Value::Null
+        },
         "raw": content,
         "system": system,
         "label_field": label_field,
@@ -2274,7 +2308,7 @@ pub async fn suggest_mapping_llm_preview(
         .provider_id
         .as_ref()
         .and_then(|id| state.provider_store.get(id))
-        .map(|p| p.num_ctx)
+        .map(|p| p.effective_num_ctx())
         .unwrap_or(8192);
     let cpt = crate::pipeline_config::CHARS_PER_TOKEN as usize;
     let system_est = system.chars().count() / cpt + 1;
@@ -2301,6 +2335,7 @@ pub async fn suggest_mapping_llm_preview(
             "system": { "chars": system.chars().count(), "est_tokens": system_est, "est_tokens_total": system_est },
             "user": { "chars": user.chars().count(), "est_tokens_per_call_max": user_est, "est_tokens_total": user_est },
             "warnings": warnings,
+            "num_ctx": num_ctx,
         },
     })))
 }
