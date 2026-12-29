@@ -781,6 +781,24 @@ fn triple_text(item: &DataItem) -> String {
     )
 }
 
+/// Surface text of an item for ALL export paths — one helper so the paths
+/// cannot drift. Pair items serialize as subject <sep> predicate <sep> object
+/// ONLY when they actually carry a relation triple; pair items with plain
+/// text only (e.g. from the curation stage) export their text, never an
+/// empty " <SEP>  <SEP> " shell.
+pub(crate) fn item_surface_text(item: &DataItem, sep: &str) -> String {
+    if matches!(item.kind, DataItemKind::Pair) && item.input_fields.subject.is_some() {
+        format!(
+            "{}{sep}{}{sep}{}",
+            item.input_fields.subject.as_deref().unwrap_or(""),
+            item.input_fields.predicate.as_deref().unwrap_or(""),
+            item.input_fields.object.as_deref().unwrap_or(""),
+        )
+    } else {
+        item.input_fields.text.clone().unwrap_or_default()
+    }
+}
+
 /// Canonical text form: REAL NFC normalization (Unicode Consortium tables),
 /// plus ligature expansions (compatibility chars NFC does NOT decompose),
 /// typographic punctuation to ASCII and zero-width char removal.
@@ -1338,13 +1356,8 @@ fn stage_export(
                 .and_then(|v| v.as_str())
                 .map(kebab)
                 .unwrap_or(item.label.clone());
-            let mut line = if item_kind == "pair" {
-                let sep_text = format!(
-                    "{}{sep}{}{sep}{}",
-                    item.input_fields.subject.as_deref().unwrap_or(""),
-                    item.input_fields.predicate.as_deref().unwrap_or(""),
-                    item.input_fields.object.as_deref().unwrap_or(""),
-                );
+            let mut line = if item_kind == "pair" && item.input_fields.subject.is_some() {
+                let sep_text = item_surface_text(item, &sep);
                 json!({
                     "subject": item.input_fields.subject,
                     "predicate": item.input_fields.predicate,
@@ -1598,14 +1611,7 @@ fn next_repeat(category_dir: &std::path::Path, prefix: &str) -> usize {
 /// Same JSONL line shape as `GET /api/datasets/{id}/export` (spaCy-convert
 /// compatible; pair items serialize as subj <SEP> pred <SEP> obj).
 fn bundle_line(item: &DataItem) -> Value {
-    let is_pair = matches!(item.kind, DataItemKind::Pair);
-    // Pair items from the curation stage may carry only a plain text (no
-    // subject/predicate/object triple) — fall back to the text field then.
-    let text = if is_pair && item.input_fields.subject.is_some() {
-        triple_text(item)
-    } else {
-        item.input_fields.text.clone().unwrap_or_default()
-    };
+    let text = item_surface_text(item, " <SEP> ");
     json!({
         "text": text,
         "label": item.label,

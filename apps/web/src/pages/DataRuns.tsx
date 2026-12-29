@@ -531,8 +531,6 @@ type RunConfig = {
   targetMode: string;
   targetArchitecture: string;
   generatedExamples: string;
-  lastSuggestSystem: string;
-  lastSuggestRaw: string;
   fileAnalysis: string;
   useFileAnalysis: boolean;
   examplesPerLabel: number;
@@ -564,8 +562,6 @@ const DEFAULT_CONFIG: RunConfig = {
   instruction: "",
   aiLabels: "",
   generatedExamples: "",
-  lastSuggestSystem: "",
-  lastSuggestRaw: "",
   fileAnalysis: "",
   useFileAnalysis: false,
   examplesPerLabel: 8,
@@ -1115,13 +1111,16 @@ export default function DataRuns() {
       });
       if (!res.ok) throw new Error(await readErrorDetail(res));
       const d = await res.json();
+      if (d.parse_ok === false) {
+        throw new Error("the model output was not valid JSON — no mapping was applied");
+      }
       const m = d.mapping ?? {};
       setMappingBackup({ ...mapping });
       setMapping((prev) => ({
         ...prev,
         text: m.text ?? prev.text,
-        label: m.label ?? "",
-        spans: m.spans ?? "",
+        label: m.label ?? prev.label,
+        spans: m.spans ?? prev.spans,
         passthrough: Array.isArray(m.passthrough) ? m.passthrough.join(", ") : prev.passthrough,
         referenceFields: Array.isArray(m.reference_fields) ? m.reference_fields.join(", ") : prev.referenceFields,
       }));
@@ -1542,8 +1541,6 @@ export default function DataRuns() {
       setLabelProposals(Array.isArray(data.labels) ? data.labels : []);
       setRawProposal(typeof data.raw === "string" ? data.raw : "");
       setRenderedSystem(typeof data.system === "string" ? data.system : "");
-      if (typeof data.system === "string") updateAndPersist("lastSuggestSystem", data.system);
-      if (typeof data.raw === "string") updateAndPersist("lastSuggestRaw", data.raw);
       // Seed the label chat with this call as turns 1/2 so further messages
       // continue the same conversation.
       setLabelChatSeed((prev) => ({
@@ -1987,12 +1984,6 @@ export default function DataRuns() {
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const stepKeys: Array<keyof RunConfig | string> = [
-        "sourceId", "chunkStrategy", "chunkMaxChars", "chunkOverlap", "chunkLabel",
-        "exampleTypes", "providerId", "aiLabels", "aiLimit", "reviewRequired", "reviewPerType",
-        "generatedExamples", "lastSuggestSystem", "lastSuggestRaw", "fileAnalysis",
-      ];
-      void stepKeys;
       try {
         const [input, prep, outs, proc, cur] = await Promise.all([
           api.getStepConfig("input"), api.getStepConfig("preprocessing"),
@@ -2042,6 +2033,7 @@ export default function DataRuns() {
         if (fileDefaults.sample_char_budget !== undefined) merged.labelSampleChars = Number(fileDefaults.sample_char_budget);
         if (fileDefaults.examples_per_label !== undefined) merged.examplesPerLabel = Number(fileDefaults.examples_per_label);
         if (fileDefaults.generated_examples) merged.generatedExamples = String(fileDefaults.generated_examples);
+        if (fileDefaults.file_analysis) merged.fileAnalysis = String(fileDefaults.file_analysis);
         if (!detail || !Array.isArray(detail.stages)) {
           setCfg(merged);
         } else {
@@ -2108,6 +2100,7 @@ export default function DataRuns() {
       reviewRequired: "curation",
       reviewPerType: "curation",
       generatedExamples: "curation",
+      fileAnalysis: "processing",
       useFileAnalysis: "processing",
       examplesPerLabel: "output_settings",
       useFieldMappingInLabels: "processing",
@@ -2140,6 +2133,7 @@ export default function DataRuns() {
     if (key === "reviewRequired") snake.review_required = value;
     if (key === "reviewPerType") snake.review_per_type = value;
     if (key === "generatedExamples") snake.generated_examples = value;
+    if (key === "fileAnalysis") snake.file_analysis = value;
     if (key === "useFileAnalysis") snake.use_file_analysis = value;
     if (key === "useFieldMappingInLabels") snake.use_field_mapping_in_labels = value;
     if (key === "useFieldMapping") snake.use_field_mapping = value;
@@ -2433,7 +2427,7 @@ export default function DataRuns() {
     { nr: "4.1", title: "Field Mapping", sub: true, mandatory: false, health: subHealth("4.1") },
     { nr: "4.2", title: "Label Strategy", sub: true, mandatory: true, health: subHealth("4.2"), executed: executedKinds.has("ai_annotate") },
     { nr: "4.3", title: "Edit prompt template", sub: true, mandatory: false, health: cfg.instruction.trim() || cfg.labelPrompt.trim() ? okH("Prompt template present.") : neutralH("Optional — default template used.") },
-    { nr: "5", title: "Examples Curation (Human Check)", mandatory: false, health: cardHealth("5").health },
+    { nr: "5", title: "Examples Curation (Human Check)", mandatory: false, health: cardHealth("5").health, executed: executedKinds.has("curation") },
     { nr: "5.1", title: "Generate/extract examples", sub: true, mandatory: false, health: cfg.generatedExamples.trim() ? okH("Curated examples saved.") : neutralH("Optional — none saved yet.") },
     { nr: "6", title: "Data Output", mandatory: true, health: cardHealth("6").health },
     { nr: "6.1", title: "Create split", sub: true, mandatory: true, health: detail?.dataset_id ? okH("Dataset present.") : neutralH("Needs an executed import.") },
@@ -2525,6 +2519,7 @@ export default function DataRuns() {
           labels: cfg.aiLabels.split(",").map((s) => s.trim()).filter(Boolean),
           label_analysis_prompt: cfg.labelPrompt,
           use_file_analysis: cfg.useFileAnalysis,
+          file_analysis: cfg.fileAnalysis || undefined,
           use_field_mapping_in_labels: cfg.useFieldMappingInLabels,
           use_field_mapping: cfg.useFieldMapping,
           chunk_mode: cfg.labelChunkMode,
@@ -2536,7 +2531,11 @@ export default function DataRuns() {
           model: cfg.modelOverride,
         };
       case "curation":
-        return { review_required: cfg.reviewRequired, review_per_type: cfg.reviewPerType };
+        return {
+          review_required: cfg.reviewRequired,
+          review_per_type: cfg.reviewPerType,
+          generated_examples: cfg.generatedExamples || undefined,
+        };
       default:
         return {};
     }
@@ -3616,6 +3615,7 @@ export default function DataRuns() {
                   <button
                     className="button button-primary"
                     onClick={() => void saveMapping()}
+                    disabled={!cfg.sourceId || !mapping.text.trim()}
                     title="Stores the mapping as the default for all runs of this source"
                   >
                     Save as source default
@@ -3802,8 +3802,8 @@ export default function DataRuns() {
                       onOpenChange={labelPreview.setOpen}
                       analysis={labelPreview.analysis}
                       description={cfg.labelChunkMode === "off"
-                        ? "Rendered from the current settings (source, mapping checkbox, user prompt) via the preview endpoint — no model call. Edits are sent as overrides with &quot;Get label suggestions&quot;."
-                        : "Chunk mode: template with {rows} — the placeholder is replaced with the rows of each chunk call (without the placeholder the rows section is appended). Edits are sent as overrides with &quot;Get label suggestions&quot;.}"}
+                        ? "Rendered from the current settings (source, mapping checkbox, user prompt) via the preview endpoint — no model call. Edits are sent as overrides with \"Get label suggestions\"."
+                        : "Chunk mode: template with {rows} — the placeholder is replaced with the rows of each chunk call (without the placeholder the rows section is appended). Edits are sent as overrides with \"Get label suggestions\"."}
                       warning={!cfg.sourceId ? "Select a source in card 1 to render the preview." : null}
                       loading={labelPreview.loading}
                       hasPreview={labelPreview.preview !== null}

@@ -2118,18 +2118,9 @@ pub async fn export_dataset(
         }
     }
     for item in &items {
-        // Pair items serialize as subject <SEP> predicate <SEP> object —
-        // the surface form spaCy CLI and the DocBin worker expect.
-        let text = if format!("{:?}", item.kind).to_lowercase() == "pair" {
-            format!(
-                "{} <SEP> {} <SEP> {}",
-                item.input_fields.subject.as_deref().unwrap_or(""),
-                item.input_fields.predicate.as_deref().unwrap_or(""),
-                item.input_fields.object.as_deref().unwrap_or(""),
-            )
-        } else {
-            item.input_fields.text.clone().unwrap_or_default()
-        };
+        // Surface form spaCy CLI and the DocBin worker expect — shared helper
+        // (pair items without a relation triple export their plain text).
+        let text = crate::routes::dataruns::item_surface_text(item, " <SEP> ");
         let line = json!({
             "text": text,
             "label": item.label,

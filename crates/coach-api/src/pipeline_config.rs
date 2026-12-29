@@ -44,6 +44,10 @@ pub struct MappingCfg {
     pub excerpt_budget: usize,
     /// Character chunk size for the whole-file LLM analysis (analyze-file).
     pub analysis_chunk_chars: usize,
+    /// Max chunks for the whole-file LLM analysis (analyze-file, even-spread
+    /// cap). Higher values let the model see more of large files at the cost
+    /// of more LLM calls.
+    pub max_analysis_chunks: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +85,7 @@ impl Default for PipelineConfig {
             mapping: MappingCfg {
                 excerpt_budget: 60_000,
                 analysis_chunk_chars: 8_000,
+                max_analysis_chunks: 8,
             },
             examples: ExamplesCfg { max_chunks: 8 },
         }
@@ -150,6 +155,11 @@ impl PipelineConfig {
     /// Max row-chunks per generate-examples run (even-spread cap).
     pub fn examples_max_chunks(&self) -> usize {
         self.examples.max_chunks.max(1)
+    }
+
+    /// Max chunks for the whole-file LLM analysis (analyze-file).
+    pub fn analysis_max_chunks(&self) -> usize {
+        self.mapping.max_analysis_chunks.max(1)
     }
 
     /// Char budget for the source text before chunking is recommended.

@@ -76,9 +76,9 @@ export default function Sessions() {
     const list = runs.filter((r) => r.session_id === selected);
     for (const run of list) {
       if (comparisons[run.id]) continue;
-      void runMetricSummary(run.id).then((summary) =>
-        setComparisons((prev) => ({ ...prev, [run.id]: summary })),
-      );
+      void runMetricSummary(run.id)
+        .then((summary) => setComparisons((prev) => ({ ...prev, [run.id]: summary })))
+        .catch(() => undefined);
     }
   }, [selected, runs, comparisons]);
 

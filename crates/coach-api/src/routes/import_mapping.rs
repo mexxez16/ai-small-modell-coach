@@ -2478,9 +2478,16 @@ pub async fn suggest_mapping_llm(
     ];
     let content = crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
     let parsed = extract_json(&content);
+    let parse_ok = parsed.is_some();
     Ok(Json(json!({
         "raw": content,
         "system": system,
+        "parse_ok": parse_ok,
+        "warning": if parse_ok {
+            Value::Null
+        } else {
+            json!("LLM output was not valid JSON — no mapping was applied.")
+        },
         "mapping": parsed.as_ref().and_then(|p| p.get("mapping").cloned()).unwrap_or(Value::Null),
         "notes": parsed.as_ref().and_then(|p| p.get("notes").cloned()).unwrap_or(Value::Null),
         "evidence": evidence,
@@ -2577,10 +2584,10 @@ pub async fn analyze_file(
     // Chunk: rows when present (chunk_rows spreads evenly when capped),
     // else plain char chunks capped with the same spread utility. A prefix
     // cap would never show the tail of large files to the model.
-    const MAX_ANALYSIS_CHUNKS: usize = 8;
+    let max_analysis_chunks = pcfg.analysis_max_chunks();
     let (chunks, total_chunks, sampled): (Vec<String>, usize, bool) = if !rows.is_empty() {
         let (kept, total, sampled) =
-            chunk_rows(&rows, pcfg.mapping.analysis_chunk_chars, MAX_ANALYSIS_CHUNKS);
+            chunk_rows(&rows, pcfg.mapping.analysis_chunk_chars, max_analysis_chunks);
         (kept.into_iter().map(|(text, _)| text).collect(), total, sampled)
     } else {
         let text = &doc.content;
@@ -2591,7 +2598,7 @@ pub async fn analyze_file(
             all.push(text[start..end].to_string());
             start = end;
         }
-        spread_cap(&all, MAX_ANALYSIS_CHUNKS)
+        spread_cap(&all, max_analysis_chunks)
     };
     let chunk_sys = crate::routes::prompts::builtin_content("builtin-analyze-chunk", crate::routes::assistant::ANALYZE_CHUNK_SYSTEM.to_string());
     let mut summaries: Vec<String> = Vec::new();
