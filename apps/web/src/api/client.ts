@@ -58,7 +58,7 @@ export type Provider = {
   thinking?: string | null;
 };
 
-export type ProviderModel = { id: string; label: string; num_ctx: number | null };
+export type ProviderModel = { id: string; label: string; num_ctx: number | null; thinking_levels?: string[] };
 
 export type VisualizeRequest = {
   worker_id?: string;
@@ -281,10 +281,12 @@ export const api = {
       {},
     ),
   listProviderModels: (id: string) =>
-    request<{ models: ProviderModel[]; source: string; active_model?: string | null }>(
-      "GET",
-      `/api/settings/providers/${id}/models`,
-    ),
+    request<{
+      models: ProviderModel[];
+      source: string;
+      active_model?: string | null;
+      thinking_levels?: string[];
+    }>("GET", `/api/settings/providers/${id}/models`),
   getVibeSettings: () =>
     request<{ config_path: string; config_exists: boolean; active_model: string | null }>(
       "GET",

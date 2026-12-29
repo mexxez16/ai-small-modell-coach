@@ -60,6 +60,76 @@ const EMPTY_FORM: FormState = {
   thinking: "",
 };
 
+/** Model picker: dropdown of dynamically loaded models (with context window
+ * in the label) plus a custom-entry text input; shows the effective ctx. */
+function ModelPicker({
+  form,
+  set,
+  models,
+  customMode,
+  setCustomMode,
+  onPick,
+}: {
+  form: FormState;
+  set: (patch: Partial<FormState>) => void;
+  models: ProviderModel[];
+  customMode: boolean;
+  setCustomMode: (v: boolean) => void;
+  onPick: (id: string) => void;
+}) {
+  const inList = models.some((m) => m.id === form.model);
+  const contexts = parseContexts(form.model_contexts_text);
+  const entry = models.find((m) => m.id === form.model);
+  const ctx = entry?.num_ctx ?? (form.model ? contexts[form.model] : undefined) ?? form.num_ctx;
+  const showInput = customMode || models.length === 0 || !inList;
+  return (
+    <>
+      {models.length > 0 && (
+        <select
+          className="select"
+          style={{ flex: 1, minWidth: 220 }}
+          value={customMode || !inList ? "__custom__" : form.model}
+          onChange={(e) => {
+            if (e.target.value === "__custom__") setCustomMode(true);
+            else {
+              setCustomMode(false);
+              onPick(e.target.value);
+            }
+          }}
+          aria-label="Model"
+          title="Dynamically loaded models; ctx = context window in tokens"
+        >
+          {models.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.label}
+              {m.num_ctx ? ` · ctx ${m.num_ctx.toLocaleString()}` : ""}
+            </option>
+          ))}
+          <option value="__custom__">
+            {form.model && !inList ? `${form.model} (custom)` : "Custom…"}
+          </option>
+        </select>
+      )}
+      {showInput && (
+        <input
+          className="text-input"
+          style={{ flex: 1, fontFamily: "var(--font-mono)", minWidth: 180 }}
+          placeholder={models.length > 0 ? "Custom model id" : "Model (Load models for a dropdown)"}
+          value={form.model}
+          onChange={(e) => {
+            set({ model: e.target.value });
+            if (models.some((m) => m.id === e.target.value)) setCustomMode(false);
+          }}
+          aria-label="Model"
+        />
+      )}
+      <span className="stat-label" title="Effective context window for the selected model (per-model entry, else provider fallback)">
+        ctx {ctx.toLocaleString()}
+      </span>
+    </>
+  );
+}
+
 function ProviderForm({
   initial,
   onSave,
@@ -75,6 +145,8 @@ function ProviderForm({
   const [modelsSource, setModelsSource] = useState("");
   const [modelsError, setModelsError] = useState<string | null>(null);
   const [modelsBusy, setModelsBusy] = useState(false);
+  const [customMode, setCustomMode] = useState(false);
+  const [thinkingLevels, setThinkingLevels] = useState<string[]>([]);
 
   const loadModels = async () => {
     if (!form.id) {
@@ -87,6 +159,7 @@ function ProviderForm({
       const r = await api.listProviderModels(form.id);
       setModels(r.models);
       setModelsSource(r.source);
+      setThinkingLevels(r.thinking_levels ?? []);
       // Merge discovered context windows into the per-model editor.
       const map = parseContexts(form.model_contexts_text);
       let changed = false;
@@ -106,6 +179,7 @@ function ProviderForm({
 
   const pickModel = (id: string) => {
     if (!id) return;
+    setCustomMode(false);
     const m = models.find((x) => x.id === id);
     const patch: Partial<FormState> = { model: id };
     if (m?.num_ctx) {
@@ -115,6 +189,20 @@ function ProviderForm({
     }
     set(patch);
   };
+
+
+  // Auto-load the dynamic model list when the form opens for a saved provider.
+  useEffect(() => {
+    if (form.id) void loadModels();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form.id]);
+
+  const modelEntry = models.find((m) => m.id === form.model);
+  const levelSource = modelEntry?.thinking_levels?.length ? modelEntry.thinking_levels : thinkingLevels;
+  const thinkingList =
+    form.thinking && !levelSource.includes(form.thinking)
+      ? [form.thinking, ...levelSource]
+      : levelSource;
 
   const applyPreset = (label: string) => {
     const preset = PROVIDER_PRESETS.find((p) => p.label === label);
@@ -178,13 +266,13 @@ function ProviderForm({
               onChange={(event) => set({ base_url: event.target.value })}
               aria-label="Base URL"
             />
-            <input
-              className="text-input"
-              style={{ flex: 1, fontFamily: "var(--font-mono)" }}
-              placeholder="Model"
-              value={form.model}
-              onChange={(event) => set({ model: event.target.value })}
-              aria-label="Model"
+            <ModelPicker
+              form={form}
+              set={set}
+              models={models}
+              customMode={customMode}
+              setCustomMode={setCustomMode}
+              onPick={pickModel}
             />
           </div>
           <div className="field-row">
@@ -248,9 +336,14 @@ function ProviderForm({
             system prompts go via <code>--system-prompt-file</code>.
           </p>
           <div className="field-row" style={{ flexWrap: "wrap", gap: 10, alignItems: "center" }}>
-            <input className="text-input" style={{ flex: 1, fontFamily: "var(--font-mono)", minWidth: 220 }}
-              placeholder="Model alias (empty = Vibe active_model)" value={form.model}
-              onChange={(e) => set({ model: e.target.value })} aria-label="Vibe model" />
+            <ModelPicker
+              form={form}
+              set={set}
+              models={models}
+              customMode={customMode}
+              setCustomMode={setCustomMode}
+              onPick={pickModel}
+            />
             <select className="select" value={form.approval_policy}
               onChange={(e) => set({ approval_policy: e.target.value })} aria-label="Approval policy">
               <option value="">Approval: CLI default</option>
@@ -259,16 +352,18 @@ function ProviderForm({
               <option value="smart-approve">smart-approve</option>
               <option value="auto-approve">auto-approve</option>
             </select>
-            <select className="select" value={form.thinking}
-              onChange={(e) => set({ thinking: e.target.value })} aria-label="Thinking level">
-              <option value="">Thinking: CLI default</option>
-              <option value="off">off</option>
-              <option value="low">low</option>
-              <option value="medium">medium</option>
-              <option value="high">high</option>
-              <option value="xhigh">xhigh</option>
-              <option value="max">max</option>
-            </select>
+            {(thinkingList.length > 0 || form.thinking) && (
+              <select className="select" value={form.thinking}
+                onChange={(e) => set({ thinking: e.target.value })} aria-label="Thinking level"
+                title={modelEntry?.thinking_levels?.length
+                  ? `Thinking levels listed by ${modelEntry.id} (catalog parameters.reasoning)`
+                  : "Global vibe thinking levels (vibe config schema)"}>
+                <option value="">Thinking: CLI default</option>
+                {thinkingList.map((l) => (
+                  <option key={l} value={l}>{l}</option>
+                ))}
+              </select>
+            )}
           </div>
         </>
       )}
@@ -277,16 +372,10 @@ function ProviderForm({
           {modelsBusy ? "Loading…" : "Load models"}
         </button>
         {models.length > 0 && (
-          <select className="select" value="" onChange={(e) => pickModel(e.target.value)} aria-label="Discovered models">
-            <option value="" disabled>
-              {models.length} models ({modelsSource}) — pick to set
-            </option>
-            {models.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.label}{m.num_ctx ? ` · ctx ${m.num_ctx.toLocaleString()}` : ""}
-              </option>
-            ))}
-          </select>
+          <span className="stat-label">
+            {models.length} models · {modelsSource}
+            {thinkingLevels.length > 0 ? ` · thinking: ${thinkingLevels.join(", ")}` : ""}
+          </span>
         )}
         {modelsError && (
           <span className="stat-label" style={{ color: "var(--color-danger)" }}>{modelsError}</span>

@@ -249,7 +249,9 @@ pub async fn test_provider(
 /// `POST /api/show` (`parameters` string contains `num_ctx N`).
 /// Vibe: `$VIBE_HOME/model_catalog_cache.json` — catalog format adapted from
 /// Overgraph UI `src/assistant.rs::parse_catalog`; `max_context_length` per
-/// model becomes the dynamic context window when present.
+/// model becomes the dynamic context window when present, and
+/// `parameters.reasoning` becomes the model's thinking levels. The response
+/// also carries the global thinking levels from `vibe config schema`.
 pub async fn list_provider_models(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -297,10 +299,24 @@ pub async fn list_provider_models(
                                 .get("max_context_length")
                                 .and_then(|v| v.as_u64())
                                 .map(|n| n as u32);
+                            // Thinking levels the model lists (catalog
+                            // parameters.reasoning) — passed to --thinking
+                            // verbatim, as `vibe --help` documents.
+                            let thinking_levels: Vec<String> = m
+                                .get("parameters")
+                                .and_then(|p| p.get("reasoning"))
+                                .and_then(|r| r.as_array())
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|x| x.as_str().map(String::from))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
                             models.push(serde_json::json!({
                                 "id": mid,
                                 "label": label,
                                 "num_ctx": num_ctx,
+                                "thinking_levels": thinking_levels,
                             }));
                         }
                     }
@@ -313,6 +329,7 @@ pub async fn list_provider_models(
                 "models": models,
                 "source": "vibe_catalog",
                 "active_model": active,
+                "thinking_levels": vibe_thinking_levels(),
             })))
         }
         ProviderKind::OpenAiCompatible => {
@@ -416,14 +433,47 @@ pub async fn list_provider_models(
                     "id": mid,
                     "label": mid,
                     "num_ctx": num_ctx,
+                    "thinking_levels": [],
                 }))
                 .collect();
             Ok(Json(serde_json::json!({
                 "models": models,
                 "source": if is_ollama { "ollama_models+show" } else { "openai_models" },
+                "thinking_levels": [],
             })))
         }
     }
+}
+
+/// Global vibe thinking levels, parsed once from `vibe config schema`
+/// (`$defs.ThinkingLevel.examples`). Cached — the schema does not change at
+/// runtime. Empty when the CLI is unavailable or the schema unparseable.
+fn vibe_thinking_levels() -> Vec<String> {
+    static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let bin = std::env::var("COACH_VIBE_BIN").unwrap_or_else(|_| "vibe".into());
+            let Ok(out) = std::process::Command::new(bin).args(["config", "schema"]).output() else {
+                return Vec::new();
+            };
+            if !out.status.success() {
+                return Vec::new();
+            }
+            let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+                return Vec::new();
+            };
+            v.get("$defs")
+                .and_then(|d| d.get("ThinkingLevel"))
+                .and_then(|t| t.get("examples"))
+                .and_then(|e| e.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .clone()
 }
 
 /// Path of the Vibe CLI user config (`~/.vibe/config.toml`).

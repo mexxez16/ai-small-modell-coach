@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { api, readErrorDetail, type DataRun, type DataRunStage, type DataSession, type SourceDoc } from "../api/client";
+import { api, readErrorDetail, type DataRun, type DataRunStage, type DataSession, type SourceDoc, type ProviderModel } from "../api/client";
 import CodeEditor from "../components/CodeEditor";
 import HelpBubble from "../components/HelpBubble";
 import { PromptPreviewDetails, usePromptPreview } from "../components/PromptPreview";
@@ -921,8 +921,11 @@ export default function DataRuns() {
   const [runs, setRuns] = useState<DataRun[]>([]);
   const [sessions, setSessions] = useState<DataSession[]>([]);
   const [sources, setSources] = useState<SourceDoc[]>([]);
-  const [providers, setProviders] = useState<Array<{ id: string; name: string; kind: string }>>([]);
+  const [providers, setProviders] = useState<
+    Array<{ id: string; name: string; kind: string; model?: string | null; num_ctx?: number; model_contexts?: Record<string, number> }>
+  >([]);
   const [providerDefaults, setProviderDefaults] = useState({ num_ctx: 8192 });
+  const [providerModels, setProviderModels] = useState<Record<string, ProviderModel[]>>({});
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [sessionFilter, setSessionFilter] = useState("");
@@ -1102,6 +1105,41 @@ export default function DataRuns() {
     context_fit: { fits: boolean; recommend_chunking: boolean; est_tokens: number; budget_chars: number; num_ctx: number };
     sample_char_budget: number;
   } | null>(null);
+  /** Effective context window of a provider entry (per-model wins, then fallback). */
+  const effectiveCtx = (p: { model?: string | null; num_ctx?: number; model_contexts?: Record<string, number> }) =>
+    (p.model && p.model_contexts?.[p.model]) || p.num_ctx || providerDefaults.num_ctx;
+
+  /** Switch the selected provider's model (persisted via Settings upsert; patch-safe). */
+  const switchProviderModel = async (modelId: string) => {
+    const p = providers.find((x) => x.id === cfg.providerId);
+    if (!p || !modelId) return;
+    const entry = (providerModels[cfg.providerId] ?? []).find((m) => m.id === modelId);
+    const model_contexts = { ...(p.model_contexts ?? {}) };
+    if (entry?.num_ctx) model_contexts[modelId] = entry.num_ctx;
+    try {
+      await api.upsertProvider({
+        id: p.id,
+        name: p.name,
+        kind: p.kind as "openai_compatible" | "vibe",
+        model: modelId,
+        model_contexts,
+      });
+      const d = await api.listProviders();
+      setProviders((d.providers ?? []) as never);
+      if (d.defaults) setProviderDefaults({ num_ctx: d.defaults.num_ctx });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  // Dynamic model list for the selected provider (cached per provider id).
+  useEffect(() => {
+    if (!cfg.providerId || providerModels[cfg.providerId]) return;
+    api.listProviderModels(cfg.providerId)
+      .then((d) => setProviderModels((prev) => ({ ...prev, [cfg.providerId]: d.models ?? [] })))
+      .catch(() => {});
+  }, [cfg.providerId, providerModels]);
+
   useEffect(() => {
     if (!cfg.sourceId) { setFileStats(null); return; }
     const prov = providers.find((p) => p.id === cfg.providerId) as
@@ -3287,10 +3325,38 @@ export default function DataRuns() {
                   <option value="">— no LLM (import only) —</option>
                   {providers.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.name} ({p.kind})
+                      {p.name} · {p.model ?? "no model"} · ctx {effectiveCtx(p).toLocaleString()}
                     </option>
                   ))}
                 </select>
+                {cfg.providerId && (providerModels[cfg.providerId]?.length ?? 0) > 0 && (
+                  <select
+                    className="select"
+                    style={{ width: 300 }}
+                    value={providers.find((p) => p.id === cfg.providerId)?.model ?? ""}
+                    onChange={(e) => void switchProviderModel(e.target.value)}
+                    aria-label="Model"
+                    title="Switches the provider's model — persisted in Settings; ctx merges into the per-model context windows"
+                  >
+                    {(() => {
+                      const current = providers.find((p) => p.id === cfg.providerId)?.model ?? "";
+                      const list = providerModels[cfg.providerId] ?? [];
+                      return (
+                        <>
+                          {current && !list.some((m) => m.id === current) && (
+                            <option value={current}>{current} (custom)</option>
+                          )}
+                          {list.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.label}
+                              {m.num_ctx ? ` · ctx ${m.num_ctx.toLocaleString()}` : ""}
+                            </option>
+                          ))}
+                        </>
+                      );
+                    })()}
+                  </select>
+                )}
                 <span className="stat-label" style={{ fontWeight: 600 }}>
                   Multi-Label: {isMultiLabel(cfg) ? "active" : "inactive (textcat only)"}
                 </span>
