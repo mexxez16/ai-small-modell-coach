@@ -1141,18 +1141,30 @@ fn sample_rows_for_prompt(all_rows: &[Value], include_budget: usize) -> (Vec<Val
     let idx: Vec<usize> = if total_chars <= include_budget {
         (0..n).collect()
     } else {
-        let mut idx: Vec<usize> = (0..n).step_by((n / 24).max(1)).collect();
-        if idx.last() != Some(&(n - 1)) {
-            idx.push(n - 1);
+        // Spread as many rows as the budget affords (on average) EVENLY
+        // across the whole file — first and last included. A prefix (or a
+        // step of 1, which degenerates to a prefix for n <= 48) would hide
+        // whole label regions in sorted files.
+        let avg = (total_chars / n).max(1);
+        let k = (include_budget / avg).max(1).min(n);
+        if k >= n {
+            (0..n).collect()
+        } else if k == 1 {
+            vec![0]
+        } else {
+            let mut idx: Vec<usize> = (0..k).map(|i| i * (n - 1) / (k - 1)).collect();
+            idx.dedup();
+            idx
         }
-        idx
     };
     let mut used = 0usize;
     for i in idx {
         let r = &all_rows[i];
         let s = serde_json::to_string(r).unwrap_or_default();
         if !rows.is_empty() && used + s.len() > include_budget {
-            break;
+            // Skip rows that would overflow and keep the spread — breaking
+            // here would truncate the tail of the file again.
+            continue;
         }
         used += s.len();
         rows.push(r.clone());
@@ -1215,6 +1227,7 @@ fn append_file_analysis(prompt: String, file_analysis: &str) -> String {
 /// auto-guessed.
 fn build_schema_block(
     root: &Value,
+    rows: &[Value],
     mapping: Option<&FieldMapping>,
     context_refs: &[String],
     num_ctx: u32,
@@ -1225,7 +1238,13 @@ fn build_schema_block(
         return (schema, None, false);
     }
     let mut keys = std::collections::BTreeSet::new();
-    collect_object_keys(root, &mut keys);
+    // Key list from the ROW objects the LLM actually sees. Collecting from
+    // the whole root would surface container keys (entity ids like "E00"
+    // of a dict-of-entities) which sort before the real field names and
+    // crowd them out of the capped list.
+    for r in rows {
+        collect_object_keys(r, &mut keys);
+    }
     let key_list = keys.iter().take(30).cloned().collect::<Vec<_>>().join(", ");
     schema.push_str("\n\nSource schema (object keys, exact spelling):\n");
     schema.push_str(&key_list);
@@ -1341,7 +1360,7 @@ fn build_suggest_prompt(
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
         .unwrap_or_default();
     let (schema, label_field, label_guessed) =
-        build_schema_block(&root, mapping.as_ref(), &context_refs, num_ctx, &cfg);
+        build_schema_block(&root, &all_rows, mapping.as_ref(), &context_refs, num_ctx, &cfg);
 
     let source_path = state.data_dir.join("sources").join(&doc.name);
     let source_path_s = source_path.display().to_string();
@@ -2344,11 +2363,16 @@ mod tests {
         }});
         let cfg = crate::pipeline_config::PipelineConfig::default();
         let m = mapping("text", Some("bfo_class"), vec![]);
-        let (schema, field, guessed) = build_schema_block(&root, Some(&m), &[], 8192, &cfg);
+        let rows = collect_rows(&root);
+        let (schema, field, guessed) = build_schema_block(&root, &rows, Some(&m), &[], 8192, &cfg);
         assert_eq!(field.as_deref(), Some("bfo_class"));
         assert!(!guessed);
         assert!(schema.contains("Entity  (×2)"));
         assert!(schema.contains("Process  (×1)"));
+        // Fix A regression: the key list shows the real field names, not
+        // the container keys ("E00") of the dict-of-entities.
+        assert!(schema.contains("bfo_class"));
+        assert!(!schema.contains("E00"));
         // verbatim, case-sensitive instruction present
         assert!(schema.contains("VERBATIM (case-sensitive)"));
         // no auto-detected reference field (category not in mapping)
@@ -2361,7 +2385,8 @@ mod tests {
         let cfg = crate::pipeline_config::PipelineConfig::default();
         let mut m = mapping("text", Some("bfo_class"), vec![]);
         m.reference_fields = vec!["category".into()];
-        let (schema, _, _) = build_schema_block(&root, Some(&m), &[], 8192, &cfg);
+        let rows = collect_rows(&root);
+        let (schema, _, _) = build_schema_block(&root, &rows, Some(&m), &[], 8192, &cfg);
         assert!(schema.contains("Reference/context field: \"category\""));
         assert!(schema.contains("root"));
     }
@@ -2370,10 +2395,27 @@ mod tests {
     fn schema_block_flags_guessed_label_field() {
         let root = json!([{"sentence": "same text", "cls": "x"}, {"sentence": "same text", "cls": "y"}, {"sentence": "same text", "cls": "z"}]);
         let cfg = crate::pipeline_config::PipelineConfig::default();
-        let (schema, field, guessed) = build_schema_block(&root, None, &[], 8192, &cfg);
+        let rows = collect_rows(&root);
+        let (schema, field, guessed) = build_schema_block(&root, &rows, None, &[], 8192, &cfg);
         assert!(guessed);
         assert_eq!(field.as_deref(), Some("cls"));
         assert!(schema.contains("GUESSED heuristically"));
+    }
+
+    #[test]
+    fn row_sample_spreads_across_whole_file_when_over_budget() {
+        // 36 rows of ~2000 chars each; the budget fits ~9. The sample must
+        // span the whole file (first AND last row), not a prefix — the old
+        // step_by((n/24).max(1)) degenerated to a prefix for n <= 48.
+        let rows: Vec<Value> = (0..36)
+            .map(|i| json!({"i": i, "text": "x".repeat(2000)}))
+            .collect();
+        let (sampled, included) = sample_rows_for_prompt(&rows, 20_000);
+        assert!(included > 0 && included < 36);
+        let first = sampled.first().unwrap()["i"].as_u64().unwrap();
+        let last = sampled.last().unwrap()["i"].as_u64().unwrap();
+        assert_eq!(first, 0);
+        assert_eq!(last, 35, "sample must reach the end of the file");
     }
 
     #[test]
