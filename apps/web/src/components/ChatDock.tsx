@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { api, AssistantProfile, AssistantStreamEvent } from "../api/client";
+import { api, AssistantProfile, AssistantStreamEvent, ProviderModel } from "../api/client";
 import { ChatMessage, latestSession, listSessions, newSessionId, titleFor, upsertSession } from "./chatStore";
 import ChatMarkdown from "./ChatMarkdown";
 import { THINKING_LEVELS } from "./chatShared";
@@ -39,7 +39,10 @@ export default function ChatDock({
   demand?: { sessionId: string; n: number } | null;
 }) {
   const [profiles, setProfiles] = useState<AssistantProfile[]>([]);
-  const [compatibleProviders, setCompatibleProviders] = useState<Array<{ id: string; name: string }>>([]);
+  const [compatibleProviders, setCompatibleProviders] = useState<
+    Array<{ id: string; name: string; kind: string; model?: string | null; num_ctx?: number; model_contexts?: Record<string, number> }>
+  >([]);
+  const [providerModels, setProviderModels] = useState<Record<string, ProviderModel[]>>({});
   const [providerId, setProviderId] = useState<string>(() => localStorage.getItem("coach.assistantProvider") ?? "");
   const [threadsByProfile, setThreadsByProfile] = useState<Record<string, ChatMessage[]>>({});
   const [activityByProfile, setActivityByProfile] = useState<Record<string, Activity[]>>({});
@@ -80,7 +83,16 @@ export default function ChatDock({
         api.listProviders(),
       ]);
       setProfiles(res.profiles);
-      setCompatibleProviders(provs.providers.map((p) => ({ id: p.id, name: p.name })));
+      setCompatibleProviders(
+        provs.providers.map((p) => ({
+          id: p.id,
+          name: p.name,
+          kind: p.kind,
+          model: p.model,
+          num_ctx: p.num_ctx,
+          model_contexts: p.model_contexts,
+        })),
+      );
       setProfileId((current) => {
         if (current && res.profiles.some((p) => p.id === current)) return current;
         // Fall back to the previous provider-style key, then to `coach`.
@@ -92,6 +104,45 @@ export default function ChatDock({
       setActivityLines(profileId, [{ kind: "line", text: err instanceof Error ? err.message : String(err) }]);
     }
   }, [profileId]);
+
+  // Dynamic model list for the selected provider (cached per provider id).
+  useEffect(() => {
+    if (!providerId || providerModels[providerId]) return;
+    api.listProviderModels(providerId)
+      .then((d) => setProviderModels((prev) => ({ ...prev, [providerId]: d.models ?? [] })))
+      .catch(() => {});
+  }, [providerId, providerModels]);
+
+  /** Switch the selected provider's model (persisted via Settings upsert; patch-safe). */
+  const switchProviderModel = async (modelId: string) => {
+    const p = compatibleProviders.find((x) => x.id === providerId);
+    if (!p || !modelId) return;
+    const entry = (providerModels[providerId] ?? []).find((m) => m.id === modelId);
+    const model_contexts = { ...(p.model_contexts ?? {}) };
+    if (entry?.num_ctx) model_contexts[modelId] = entry.num_ctx;
+    try {
+      await api.upsertProvider({
+        id: p.id,
+        name: p.name,
+        kind: p.kind as "openai_compatible" | "vibe",
+        model: modelId,
+        model_contexts,
+      });
+      const d = await api.listProviders();
+      setCompatibleProviders(
+        (d.providers ?? []).map((x) => ({
+          id: x.id,
+          name: x.name,
+          kind: x.kind,
+          model: x.model,
+          num_ctx: x.num_ctx,
+          model_contexts: x.model_contexts,
+        })),
+      );
+    } catch (err) {
+      setActivityLines(profileId, [{ kind: "line", text: err instanceof Error ? err.message : String(err) }]);
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -270,6 +321,34 @@ export default function ChatDock({
             <option key={p.id} value={p.id}>{p.name}</option>
           ))}
         </select>
+        {providerId && (providerModels[providerId]?.length ?? 0) > 0 && (
+          <select
+            className="select"
+            aria-label="Model"
+            title="Switches the provider's model — persisted in Settings; ctx merges into the per-model context windows"
+            value={compatibleProviders.find((p) => p.id === providerId)?.model ?? ""}
+            disabled={busy}
+            onChange={(e) => void switchProviderModel(e.target.value)}
+          >
+            {(() => {
+              const current = compatibleProviders.find((p) => p.id === providerId)?.model ?? "";
+              const list = providerModels[providerId] ?? [];
+              return (
+                <>
+                  {current && !list.some((m) => m.id === current) && (
+                    <option value={current}>{current} (custom)</option>
+                  )}
+                  {list.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                      {m.num_ctx ? ` · ctx ${m.num_ctx.toLocaleString()}` : ""}
+                    </option>
+                  ))}
+                </>
+              );
+            })()}
+          </select>
+        )}
         <button className="button button-ghost" onClick={onClose} aria-label="Close assistant dock">
           Hide
         </button>
