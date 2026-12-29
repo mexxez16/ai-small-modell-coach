@@ -10,7 +10,9 @@ pub struct SuggestCfg {
     /// Hard cap for distinct label-field values shown in the schema block.
     /// None = derive from the provider context window.
     pub label_value_cap: Option<usize>,
-    /// Character budget for the item sample sent to the model.
+    /// Character budget for the item sample sent to the model. Default
+    /// 60_000 aligns with the 4.1 mapping excerpt budget so 4.2 sees the
+    /// same data volume by default.
     pub sample_char_budget: usize,
     /// Max sample values shown per key in the schema-evidence block.
     pub schema_sample_cap: usize,
@@ -57,7 +59,7 @@ impl Default for PipelineConfig {
         Self {
             suggest: SuggestCfg {
                 label_value_cap: None,
-                sample_char_budget: 20_000,
+                sample_char_budget: 60_000,
                 schema_sample_cap: 20,
                 chunk_mode: "off".into(),
                 chunk_tokens: 8_000,

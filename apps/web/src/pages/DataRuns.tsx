@@ -513,6 +513,7 @@ type RunConfig = {
   labelChunkMode: string;
   labelChunkTokens: number;
   labelChunkMaxCalls: number;
+  labelSampleChars: number;
 };
 
 const DEFAULT_CONFIG: RunConfig = {
@@ -545,6 +546,7 @@ const DEFAULT_CONFIG: RunConfig = {
   labelChunkMode: "off",
   labelChunkTokens: 8000,
   labelChunkMaxCalls: 6,
+  labelSampleChars: 60000,
   labelPrompt: "",
   strictLabels: true,
   aiLimit: 0,
@@ -1017,8 +1019,8 @@ export default function DataRuns() {
   // the preview endpoint, edits become overrides sent with the LLM call.
   const mapPreview = usePromptPreview({
     endpoint: cfg.sourceId ? `/api/imports/${cfg.sourceId}/suggest-mapping-llm/preview` : null,
-    buildBody: () => ({ instruction: mapInstruction }),
-    deps: [mapInstruction],
+    buildBody: () => ({ instruction: mapInstruction, provider_id: cfg.providerId }),
+    deps: [mapInstruction, cfg.providerId],
   });
   const [suggestedFields, setSuggestedFields] = useState<Set<string>>(new Set());
   const [suggestBusy, setSuggestBusy] = useState(false);
@@ -1387,6 +1389,7 @@ export default function DataRuns() {
     chunk_mode: cfg.labelChunkMode,
     chunk_tokens: cfg.labelChunkTokens,
     chunk_max_calls: cfg.labelChunkMaxCalls,
+    sample_char_budget: cfg.labelSampleChars,
     file_analysis: cfg.useFileAnalysis && cfg.fileAnalysis ? cfg.fileAnalysis : undefined,
     context: {
       run_id: runId ?? "",
@@ -1410,7 +1413,7 @@ export default function DataRuns() {
     endpoint: cfg.sourceId && labelMode === "llm" ? `/api/imports/${cfg.sourceId}/suggest-labels/preview` : null,
     buildBody: suggestBody,
     analyzeAlways: true,
-    deps: [cfg.sourceId, cfg.providerId, cfg.labelPrompt, cfg.targetComponent, cfg.targetMode, cfg.exampleTypes, cfg.useFieldMappingInLabels, cfg.useFieldMapping, cfg.useFileAnalysis, cfg.fileAnalysis, mapping.text, mapping.label, mapping.referenceFields, labelMode, runId, cfg.labelChunkMode, cfg.labelChunkTokens, cfg.labelChunkMaxCalls, selfConsistency],
+    deps: [cfg.sourceId, cfg.providerId, cfg.labelPrompt, cfg.targetComponent, cfg.targetMode, cfg.exampleTypes, cfg.useFieldMappingInLabels, cfg.useFieldMapping, cfg.useFileAnalysis, cfg.fileAnalysis, mapping.text, mapping.label, mapping.referenceFields, labelMode, runId, cfg.labelChunkMode, cfg.labelChunkTokens, cfg.labelChunkMaxCalls, cfg.labelSampleChars, selfConsistency],
   });
 
   const fetchLabelProposals = async () => {
@@ -1927,6 +1930,7 @@ export default function DataRuns() {
         if (fileDefaults.chunk_mode !== undefined) merged.labelChunkMode = String(fileDefaults.chunk_mode);
         if (fileDefaults.chunk_tokens !== undefined) merged.labelChunkTokens = Number(fileDefaults.chunk_tokens);
         if (fileDefaults.chunk_max_calls !== undefined) merged.labelChunkMaxCalls = Number(fileDefaults.chunk_max_calls);
+        if (fileDefaults.sample_char_budget !== undefined) merged.labelSampleChars = Number(fileDefaults.sample_char_budget);
         if (fileDefaults.examples_per_label !== undefined) merged.examplesPerLabel = Number(fileDefaults.examples_per_label);
         if (!detail || !Array.isArray(detail.stages)) {
           setCfg(merged);
@@ -2000,6 +2004,7 @@ export default function DataRuns() {
       labelChunkMode: "processing",
       labelChunkTokens: "processing",
       labelChunkMaxCalls: "processing",
+      labelSampleChars: "processing",
       targetComponent: "output_settings",
       targetMode: "output_settings",
       targetArchitecture: "output_settings",
@@ -2029,6 +2034,7 @@ export default function DataRuns() {
     if (key === "labelChunkMode") snake.chunk_mode = value;
     if (key === "labelChunkTokens") snake.chunk_tokens = value;
     if (key === "labelChunkMaxCalls") snake.chunk_max_calls = value;
+    if (key === "labelSampleChars") snake.sample_char_budget = value;
     if (key === "examplesPerLabel") snake.examples_per_label = value;
     if (key === "targetComponent" || key === "targetMode" || key === "targetArchitecture") {
       snake.target_schema = {
@@ -2412,6 +2418,7 @@ export default function DataRuns() {
           chunk_mode: cfg.labelChunkMode,
           chunk_tokens: cfg.labelChunkTokens,
           chunk_max_calls: cfg.labelChunkMaxCalls,
+          sample_char_budget: cfg.labelSampleChars,
           strict_labels: cfg.strictLabels,
           limit: cfg.aiLimit,
           model: cfg.modelOverride,
@@ -2483,6 +2490,7 @@ export default function DataRuns() {
     if (values.chunk_mode !== undefined) next.labelChunkMode = String(values.chunk_mode);
     if (values.chunk_tokens !== undefined) next.labelChunkTokens = Number(values.chunk_tokens);
     if (values.chunk_max_calls !== undefined) next.labelChunkMaxCalls = Number(values.chunk_max_calls);
+    if (values.sample_char_budget !== undefined) next.labelSampleChars = Number(values.sample_char_budget);
     if (values.examples_per_label !== undefined) next.examplesPerLabel = Number(values.examples_per_label);
     if (values.target_schema !== undefined) {
       const t = values.target_schema as
@@ -3630,6 +3638,18 @@ export default function DataRuns() {
                             disabled={cfg.labelChunkMode === "off"}
                             onChange={(e) => updateAndPersist("labelChunkMaxCalls", Math.min(50, Math.max(1, Number(e.target.value) || 1)))}
                             style={{ width: 80 }}
+                          />
+                        </label>
+                        <label style={{ display: "flex", gap: 6, alignItems: "center" }} title="Character budget for the row sample sent to the model — raise it to show more of the source file (default 60000, aligned with the 4.1 excerpt budget). The analysis below warns when the prompt exceeds the provider context window.">
+                          <span className="stat-label" style={{ margin: 0 }}>Sample budget (chars)</span>
+                          <input
+                            className="input"
+                            type="number"
+                            min={2000}
+                            step={5000}
+                            value={cfg.labelSampleChars}
+                            onChange={(e) => updateAndPersist("labelSampleChars", Math.max(2000, Number(e.target.value) || 2000))}
+                            style={{ width: 110 }}
                           />
                         </label>
                         <span className="stat-label">Merge: union (deterministic)</span>

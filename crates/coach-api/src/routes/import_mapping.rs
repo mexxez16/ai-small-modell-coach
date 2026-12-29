@@ -359,6 +359,10 @@ pub struct SuggestLabelsRequest {
     /// Max chunk calls per suggestion run (even-spread cap).
     #[serde(default)]
     pub chunk_max_calls: Option<usize>,
+    /// Character budget for the row sample in the prompt (4.2 UI "Sample
+    /// budget"). Overrides pipeline.json suggest.sample_char_budget.
+    #[serde(default)]
+    pub sample_char_budget: Option<usize>,
 }
 
 fn default_true() -> bool {
@@ -1094,7 +1098,7 @@ fn schema_evidence(rows: &[Value], sample_cap: usize) -> Value {
                     acc.types.insert(t);
                     if let Some(s) = s {
                         let s = s.trim();
-                        // URIs (ontologische IRIs, Links) sind nie Label-Werte.
+                        // URIs (ontological IRIs, links) are never label values.
                         if !s.is_empty() && s.len() <= 48 && !s.starts_with("http://") && !s.starts_with("https://") {
                             acc.len_sum += s.len();
                             acc.len_n += 1;
@@ -1283,6 +1287,15 @@ fn build_schema_block(
     let key_list = keys.iter().take(30).cloned().collect::<Vec<_>>().join(", ");
     schema.push_str("\n\nSource schema (object keys, exact spelling):\n");
     schema.push_str(&key_list);
+    // Per-key evidence (types, distinct counts, avg length, sample values) —
+    // same richness as the 4.1 mapping-suggestion prompt.
+    let evidence = schema_evidence(rows, cfg.schema_sample_cap());
+    if let Some(ev_keys) = evidence.get("keys").and_then(|k| k.as_array()) {
+        if !ev_keys.is_empty() {
+            schema.push_str("\n\nSchema evidence (per object key: type, distinct values, avg length, sample values):\n");
+            schema.push_str(&serde_json::to_string_pretty(&evidence).unwrap_or_default());
+        }
+    }
 
     let mapped = mapping
         .and_then(|m| m.label.clone())
@@ -1390,8 +1403,9 @@ fn build_suggest_prompt(
     let total_items = all_rows.len();
     // Inclusion budget: sample budget, but at least half the context window —
     // the LLM should see as much of the file as the model can hold.
-    let include_budget = cfg
-        .sample_char_budget()
+    let include_budget = body
+        .sample_char_budget
+        .unwrap_or_else(|| cfg.sample_char_budget())
         .max((num_ctx as f64 * crate::pipeline_config::CHARS_PER_TOKEN * cfg.preprocessing.context_safety_factor * 0.5) as usize);
     // Stratified sample across the whole file (so sorted files don't hide
     // whole label regions); ALL rows when they fit the budget.
@@ -2242,6 +2256,10 @@ pub async fn suggest_mapping_llm(
 pub struct SuggestMappingLlmPreviewRequest {
     #[serde(default)]
     pub instruction: String,
+    /// Optional provider — when given, the preview warns when the rendered
+    /// prompt exceeds that provider's context window (same check as 4.2).
+    #[serde(default)]
+    pub provider_id: Option<String>,
 }
 
 pub async fn suggest_mapping_llm_preview(
@@ -2252,9 +2270,22 @@ pub async fn suggest_mapping_llm_preview(
     let doc = state.storage.get_source_doc(&source_id)?;
     let (system, user, _evidence, rows) =
         build_mapping_llm_prompts(&doc.name, &doc.content, &body.instruction, &state.data_dir);
+    let num_ctx = body
+        .provider_id
+        .as_ref()
+        .and_then(|id| state.provider_store.get(id))
+        .map(|p| p.num_ctx)
+        .unwrap_or(8192);
     let cpt = crate::pipeline_config::CHARS_PER_TOKEN as usize;
     let system_est = system.chars().count() / cpt + 1;
     let user_est = user.chars().count() / cpt + 1;
+    let est = system_est + user_est;
+    let mut warnings = Vec::new();
+    if est > num_ctx as usize {
+        warnings.push(format!(
+            "Prompt ≈{est} tokens exceeds the provider context window (num_ctx={num_ctx})."
+        ));
+    }
     Ok(Json(json!({
         "system": system,
         "user": user,
@@ -2269,7 +2300,7 @@ pub async fn suggest_mapping_llm_preview(
             "est_tokens_total": system_est + user_est,
             "system": { "chars": system.chars().count(), "est_tokens": system_est, "est_tokens_total": system_est },
             "user": { "chars": user.chars().count(), "est_tokens_per_call_max": user_est, "est_tokens_total": user_est },
-            "warnings": [],
+            "warnings": warnings,
         },
     })))
 }
