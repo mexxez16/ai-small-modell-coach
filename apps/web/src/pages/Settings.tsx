@@ -402,6 +402,8 @@ export default function Settings() {
   const [modelPath, setModelPath] = useState("en_core_web_sm");
   const [error, setError] = useState<string | null>(null);
   const [vibeModel, setVibeModel] = useState("");
+  const [vibeModels, setVibeModels] = useState<ProviderModel[]>([]);
+  const [vibeCustom, setVibeCustom] = useState(false);
   const [vibePath, setVibePath] = useState<string | null>(null);
   const [vibeStatus, setVibeStatus] = useState<string | null>(null);
 
@@ -423,6 +425,15 @@ export default function Settings() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // Dynamic model list for the vibe default-model card (via the first vibe provider).
+  useEffect(() => {
+    const vibeProvider = providers.find((p) => p.kind === "vibe");
+    if (!vibeProvider) return;
+    api.listProviderModels(vibeProvider.id)
+      .then((d) => setVibeModels(d.models ?? []))
+      .catch(() => {});
+  }, [providers]);
 
   const saveProvider = async (form: FormState) => {
     try {
@@ -600,26 +611,59 @@ export default function Settings() {
       <div className="card">
         <h3 className="card-title">Mistral Vibe: default model</h3>
         <p className="stat-label">
-          The Mistral Vibe CLI picks its model via the{" "}
+          The Mistral Vibe CLI picks its default model via the{" "}
           <code>active_model</code> entry in its own configuration file
-          {vibePath ? <span> (<code>{vibePath}</code>)</span> : null}. Here you can
-          read and overwrite that model — it then applies to chat and headless
-          calls of the Vibe agent (e.g. <code>vibe -p …</code>). The CLI itself
-          has no <code>--model</code> switch, so the Coach writes directly into
-          the configuration.
+          {vibePath ? <span> (<code>{vibePath}</code>)</span> : null}. Coach calls pass{" "}
+          <code>--model</code> from the provider profile when one is set — that overrides{" "}
+          <code>active_model</code> for the call without saving it. This entry remains the
+          fallback for providers without a model and the default for interactive{" "}
+          <code>vibe</code> sessions outside the Coach. Here you can read and overwrite it.
         </p>
         <div className="field-row">
-          <input
-            className="text-input"
-            style={{ flex: 1, fontFamily: "var(--font-mono)", minWidth: 300 }}
-            placeholder="e.g. mistral-small-latest"
-            value={vibeModel}
-            onChange={(event) => {
-              setVibeModel(event.target.value);
-              setVibeStatus(null);
-            }}
-            aria-label="Mistral Vibe model"
-          />
+          {vibeModels.length > 0 && (
+            <select
+              className="select"
+              style={{ flex: 1, minWidth: 300 }}
+              value={vibeCustom || !vibeModels.some((m) => m.id === vibeModel) ? "__custom__" : vibeModel}
+              onChange={(e) => {
+                if (e.target.value === "__custom__") {
+                  setVibeCustom(true);
+                } else {
+                  setVibeCustom(false);
+                  setVibeModel(e.target.value);
+                  setVibeStatus(null);
+                }
+              }}
+              aria-label="Mistral Vibe model"
+              title="Dynamically loaded from the Vibe model catalog; ctx = context window"
+            >
+              {vibeModels.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label}
+                  {m.num_ctx ? ` · ctx ${m.num_ctx.toLocaleString()}` : ""}
+                </option>
+              ))}
+              <option value="__custom__">
+                {vibeModel && !vibeModels.some((m) => m.id === vibeModel)
+                  ? `${vibeModel} (custom)`
+                  : "Custom…"}
+              </option>
+            </select>
+          )}
+          {(vibeCustom || vibeModels.length === 0 || !vibeModels.some((m) => m.id === vibeModel)) && (
+            <input
+              className="text-input"
+              style={{ flex: 1, fontFamily: "var(--font-mono)", minWidth: 300 }}
+              placeholder="e.g. mistral-small-latest"
+              value={vibeModel}
+              onChange={(event) => {
+                setVibeModel(event.target.value);
+                setVibeStatus(null);
+                if (vibeModels.some((m) => m.id === event.target.value)) setVibeCustom(false);
+              }}
+              aria-label="Mistral Vibe model"
+            />
+          )}
           <button
             className="button button-primary"
             disabled={!vibeModel.trim()}
