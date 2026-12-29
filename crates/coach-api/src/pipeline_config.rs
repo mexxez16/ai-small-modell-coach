@@ -14,6 +14,16 @@ pub struct SuggestCfg {
     pub sample_char_budget: usize,
     /// Max sample values shown per key in the schema-evidence block.
     pub schema_sample_cap: usize,
+    /// Prompt-chunking mode for suggest-labels: "off" (legacy: sample +
+    /// discovery batches), "auto" (single call when all rows fit the chunk
+    /// budget, else chunk calls), "on" (always chunk at the chunk size).
+    pub chunk_mode: String,
+    /// Chunk size in tokens for chunked suggestion calls (converted to
+    /// chars via CHARS_PER_TOKEN). Large values allowed — the ceiling is
+    /// the provider context window, checked deterministically.
+    pub chunk_tokens: usize,
+    /// Max chunk calls per suggestion run (even-spread cap).
+    pub chunk_max_calls: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +59,9 @@ impl Default for PipelineConfig {
                 label_value_cap: None,
                 sample_char_budget: 20_000,
                 schema_sample_cap: 20,
+                chunk_mode: "off".into(),
+                chunk_tokens: 8_000,
+                chunk_max_calls: 6,
             },
             preprocessing: PreprocCfg {
                 context_safety_factor: 0.6,

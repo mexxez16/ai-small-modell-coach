@@ -1,7 +1,21 @@
 import { useEffect, useState, type ReactNode } from "react";
 import CodeEditor from "./CodeEditor";
 
-export type PromptPair = { system: string; user: string };
+export type PromptPair = { system: string; user: string; userTemplate?: string };
+
+/** Deterministic prompt/chunk analysis from the preview endpoint — computed
+ * WITHOUT any LLM call, displayed live in the UI while settings change. */
+export type PromptAnalysis = {
+  mode: string;
+  applicable: boolean;
+  calls: number;
+  chunks: Array<{ i: number; rows: number; chars: number; est_tokens: number }>;
+  chunks_total: number;
+  sampled: boolean;
+  est_tokens_per_call_max: number;
+  est_tokens_total: number;
+  warnings: string[];
+} | null;
 
 /**
  * Shared live prompt preview (used by 4.1 suggest-mapping-llm and 4.2
@@ -16,14 +30,18 @@ export function usePromptPreview(options: {
   endpoint: string | null;
   buildBody: () => unknown;
   deps: readonly unknown[];
+  /** Fetch even while the details dropdown is closed — powers the always-
+   * visible deterministic analysis line (token/call estimates). */
+  analyzeAlways?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [preview, setPreview] = useState<PromptPair | null>(null);
   const [override, setOverride] = useState<PromptPair | null>(null);
   const [loading, setLoading] = useState(false);
+  const [analysis, setAnalysis] = useState<PromptAnalysis>(null);
 
   useEffect(() => {
-    if (!open || !options.endpoint) {
+    if ((!open && !options.analyzeAlways) || !options.endpoint) {
       setLoading(false);
       return;
     }
@@ -37,12 +55,26 @@ export function usePromptPreview(options: {
         body: JSON.stringify(buildBody()),
       })
         .then((r) => (r.ok ? r.json() : null))
-        .then((d: { system?: string; user?: string } | null) => {
-          if (d && typeof d.system === "string") {
-            setPreview({ system: d.system, user: typeof d.user === "string" ? d.user : "" });
-          }
-          setLoading(false);
-        })
+        .then(
+          (
+            d: {
+              system?: string;
+              user?: string;
+              user_template?: string;
+              analysis?: PromptAnalysis;
+            } | null,
+          ) => {
+            if (d && typeof d.system === "string") {
+              setPreview({
+                system: d.system,
+                user: typeof d.user === "string" ? d.user : "",
+                userTemplate: typeof d.user_template === "string" ? d.user_template : undefined,
+              });
+            }
+            setAnalysis(d?.analysis ?? null);
+            setLoading(false);
+          },
+        )
         .catch(() => setLoading(false));
     }, 600);
     return () => window.clearTimeout(t);
@@ -55,7 +87,7 @@ export function usePromptPreview(options: {
     setPreview(null);
   };
 
-  return { open, setOpen, preview, override, setOverride, loading, reset };
+  return { open, setOpen, preview, override, setOverride, loading, analysis, reset };
 }
 
 /** Shared prompt-preview dropdown: summary, description, optional warning and
@@ -128,5 +160,41 @@ export function PromptPreviewDetails(props: {
         )}
       </div>
     </details>
+  );
+}
+
+/** Compact live analysis line: planned calls, token estimates, warnings.
+ * Rendered from the deterministic preview-endpoint analysis — no LLM call. */
+export function PromptAnalysisLine({ analysis }: { analysis: PromptAnalysis }) {
+  if (!analysis) return null;
+  return (
+    <div
+      className="stat-label"
+      style={{
+        marginTop: 6,
+        padding: "6px 8px",
+        border: "1px solid var(--color-border)",
+        borderRadius: 6,
+      }}
+    >
+      <div>
+        Plan ({analysis.mode}): <b>{analysis.calls}</b> call{analysis.calls === 1 ? "" : "s"}
+        {analysis.chunks_total > 1
+          ? ` over ${analysis.chunks.length} of ${analysis.chunks_total} chunks${analysis.sampled ? " (spread-capped)" : ""}`
+          : ""}
+        {" · "}≈<b>{analysis.est_tokens_per_call_max}</b> tokens/call · ≈
+        <b>{analysis.est_tokens_total}</b> total
+      </div>
+      {!analysis.applicable && (
+        <div style={{ color: "var(--color-warning)" }}>
+          Chunking not applicable — single call with content excerpt.
+        </div>
+      )}
+      {analysis.warnings.map((w, i) => (
+        <div key={i} style={{ color: "var(--color-warning)" }}>
+          {w}
+        </div>
+      ))}
+    </div>
   );
 }

@@ -348,6 +348,17 @@ pub struct SuggestLabelsRequest {
     pub system_override: Option<String>,
     #[serde(default)]
     pub user_override: Option<String>,
+    /// Prompt-chunking mode for the suggestion calls: "off" (legacy: sample
+    /// + discovery batches), "auto" (single call when all rows fit the chunk
+    /// budget, else chunk calls), "on" (always chunk at the chunk size).
+    #[serde(default)]
+    pub chunk_mode: Option<String>,
+    /// Chunk size in tokens (converted to chars via CHARS_PER_TOKEN).
+    #[serde(default)]
+    pub chunk_tokens: Option<usize>,
+    /// Max chunk calls per suggestion run (even-spread cap).
+    #[serde(default)]
+    pub chunk_max_calls: Option<usize>,
 }
 
 fn default_true() -> bool {
@@ -1342,6 +1353,13 @@ fn build_schema_block(
 struct SuggestPrompt {
     system: String,
     user: String,
+    /// User-prompt template with a `{rows}` placeholder where the rows
+    /// section goes — rendered per chunk call in chunk mode and editable
+    /// as the template in the 4.2 preview.
+    user_template: String,
+    /// Chars of everything except the rows section (system + prefix +
+    /// suffix) — basis for the deterministic per-call token estimate.
+    global_chars: usize,
     all_rows: Vec<Value>,
     include_budget: usize,
     sampled_rows: usize,
@@ -1453,17 +1471,21 @@ fn build_suggest_prompt(
         system.push_str("\n\n## Output format\n");
         system.push_str(&out_fmt);
     }
-    let sample_text = if rows.is_empty() {
+    // Split into prefix / rows section / suffix so chunk mode can render
+    // the same prompt per chunk call. The off-mode assembly
+    // (prefix + rows_section + suffix) is byte-identical to the previous
+    // single-prompt output.
+    let (user_prefix, rows_section) = if rows.is_empty() {
         // Nested documents without flat rows: strategic excerpt spanning the
         // whole file up to the include budget (NOT a tiny fixed excerpt).
-        format!(
+        (String::new(), format!(
             "Source file: {} ({})\nNot a flat table format. Content excerpt ({} of {} chars, spans head/middle/tail):\n{}",
             doc.name,
             source_path.display(),
             include_budget.min(doc.content.chars().count()),
             doc.content.chars().count(),
             excerpt_strategic(&doc.content, include_budget)
-        )
+        ))
     } else {
         let lines: Vec<String> = rows
             .iter()
@@ -1472,28 +1494,29 @@ fn build_suggest_prompt(
                 format!("- {raw}")
             })
             .collect();
-        format!(
-            "Source file: {} ({})\n{included_items} of {total_items} items included:\n{}",
-            doc.name,
-            source_path.display(),
-            lines.join("\n")
+        (
+            format!("Source file: {} ({})\n", doc.name, source_path.display()),
+            format!("{included_items} of {total_items} items included:\n{}", lines.join("\n")),
         )
     };
     let user_prompt = body.user_prompt.trim();
-    let user_items = format!("{sample_text}{schema}");
-    let user = if user_prompt.is_empty() {
-        user_items.clone()
-    } else {
-        format!("{user_items}\n\nAdditional instruction from the user:\n{user_prompt}")
-    };
-    let user = match &body.file_analysis {
-        Some(fa) => append_file_analysis(user, fa),
-        None => user,
-    };
+    let mut user_suffix = schema.clone();
+    if !user_prompt.is_empty() {
+        user_suffix.push_str(&format!("\n\nAdditional instruction from the user:\n{user_prompt}"));
+    }
+    if let Some(fa) = &body.file_analysis {
+        user_suffix = append_file_analysis(user_suffix, fa);
+    }
+    let user = format!("{user_prefix}{rows_section}{user_suffix}");
+    let user_template = format!("{user_prefix}{{rows}}{user_suffix}");
+    let global_chars =
+        system.chars().count() + user_prefix.chars().count() + user_suffix.chars().count();
 
     Ok(SuggestPrompt {
         system,
         user,
+        user_template,
+        global_chars,
         all_rows,
         include_budget,
         sampled_rows: rows.len(),
@@ -1501,6 +1524,223 @@ fn build_suggest_prompt(
         label_field,
         label_guessed,
     })
+}
+
+/// One planned chunk call: which rows it carries and the deterministic
+/// size estimate (chars + ≈tokens incl. the global context).
+#[derive(Clone)]
+struct SuggestChunk {
+    row_indices: Vec<usize>,
+    chars: usize,
+    est_tokens: usize,
+}
+
+/// Deterministic chunk plan for the suggest-labels calls — computed WITHOUT
+/// any LLM call, shared by the preview endpoint (live UI analysis) and the
+/// real execution so plan and execution can never drift apart.
+struct SuggestChunkPlan {
+    applicable: bool,
+    chunks: Vec<SuggestChunk>,
+    chunks_total: usize,
+    sampled: bool,
+    calls: usize,
+    est_tokens_per_call_max: usize,
+    est_tokens_total: usize,
+    warnings: Vec<String>,
+}
+
+impl SuggestChunkPlan {
+    fn to_json(&self) -> Value {
+        json!({
+            "applicable": self.applicable,
+            "calls": self.calls,
+            "chunks": self.chunks.iter().enumerate().map(|(i, c)| json!({
+                "i": i + 1,
+                "rows": c.row_indices.len(),
+                "chars": c.chars,
+                "est_tokens": c.est_tokens,
+            })).collect::<Vec<_>>(),
+            "chunks_total": self.chunks_total,
+            "sampled": self.sampled,
+            "est_tokens_per_call_max": self.est_tokens_per_call_max,
+            "est_tokens_total": self.est_tokens_total,
+            "warnings": self.warnings,
+        })
+    }
+}
+
+fn plan_suggest_chunks(
+    all_rows: &[Value],
+    global_chars: usize,
+    chunk_tokens: usize,
+    max_calls: usize,
+    num_ctx: u32,
+    self_consistency: bool,
+) -> SuggestChunkPlan {
+    let sc_mul = if self_consistency { 3 } else { 1 };
+    let cpt = crate::pipeline_config::CHARS_PER_TOKEN as usize; // 4 chars/token
+    if all_rows.is_empty() {
+        return SuggestChunkPlan {
+            applicable: false,
+            chunks: Vec::new(),
+            chunks_total: 0,
+            sampled: false,
+            calls: sc_mul,
+            est_tokens_per_call_max: 0,
+            est_tokens_total: 0,
+            warnings: vec![
+                "No flat rows found — chunking is not applicable; a single call with a content excerpt is used.".into(),
+            ],
+        };
+    }
+    let mut warnings: Vec<String> = Vec::new();
+    let chunk_chars = (chunk_tokens.max(1) * cpt).max(cpt);
+    let rows_budget = chunk_chars.saturating_sub(global_chars).max(2000);
+    if global_chars >= chunk_chars {
+        warnings.push(format!(
+            "Global context (≈{} tokens) exceeds the chunk budget (≈{} tokens) — rows budget clamped to a minimum.",
+            global_chars / cpt + 1,
+            chunk_tokens
+        ));
+    }
+    // Build chunks sequentially over ALL rows — chunk mode covers the whole
+    // file, unlike the off-mode sample.
+    let mut raw: Vec<SuggestChunk> = Vec::new();
+    let mut cur_indices: Vec<usize> = Vec::new();
+    let mut cur_chars = 0usize;
+    for (i, r) in all_rows.iter().enumerate() {
+        let n = serde_json::to_string(r).map(|s| s.len()).unwrap_or(0) + 3; // "- " + "\n" + reserve
+        if !cur_indices.is_empty() && cur_chars + n > rows_budget {
+            raw.push(SuggestChunk {
+                row_indices: std::mem::take(&mut cur_indices),
+                chars: cur_chars,
+                est_tokens: 0,
+            });
+            cur_chars = 0;
+        }
+        cur_chars += n;
+        cur_indices.push(i);
+    }
+    if !cur_indices.is_empty() {
+        raw.push(SuggestChunk {
+            row_indices: cur_indices,
+            chars: cur_chars,
+            est_tokens: 0,
+        });
+    }
+    let chunks_total = raw.len();
+    let (kept, _, sampled) = spread_cap(&raw, max_calls.max(1));
+    let mut chunks: Vec<SuggestChunk> = Vec::new();
+    let mut est_max = 0usize;
+    let mut est_total = 0usize;
+    for c in &kept {
+        let chars = c.chars + 64; // chunk header estimate
+        let est_tokens = (global_chars + chars) / cpt + 1;
+        est_max = est_max.max(est_tokens);
+        est_total += est_tokens * sc_mul;
+        chunks.push(SuggestChunk {
+            row_indices: c.row_indices.clone(),
+            chars,
+            est_tokens,
+        });
+    }
+    if est_max > num_ctx as usize {
+        warnings.push(format!(
+            "Largest chunk call ≈{est_max} tokens exceeds the provider context window (num_ctx={num_ctx}) — reduce the chunk size."
+        ));
+    }
+    SuggestChunkPlan {
+        applicable: true,
+        calls: chunks.len() * sc_mul,
+        chunks,
+        chunks_total,
+        sampled,
+        est_tokens_per_call_max: est_max,
+        est_tokens_total: est_total,
+        warnings,
+    }
+}
+
+/// Render the user prompt for one chunk call from the template: `{rows}` is
+/// replaced with the chunk's rows section; without the placeholder the rows
+/// section is appended (so rows are never lost).
+fn render_chunk_user(template: &str, rows_section: &str) -> String {
+    if template.contains("{rows}") {
+        template.replace("{rows}", rows_section)
+    } else {
+        format!("{template}\n\n{rows_section}")
+    }
+}
+
+/// Build the rows section for one chunk call. Single-chunk plans use the
+/// standard header so they look like a normal call.
+fn chunk_rows_section(all_rows: &[Value], chunk: &SuggestChunk, index: usize, total_chunks: usize) -> String {
+    let lines: Vec<String> = chunk
+        .row_indices
+        .iter()
+        .map(|&i| format!("- {}", serde_json::to_string(&all_rows[i]).unwrap_or_default()))
+        .collect();
+    let total = all_rows.len();
+    let k = chunk.row_indices.len();
+    if total_chunks <= 1 {
+        format!("{k} of {total} items included:\n{}", lines.join("\n"))
+    } else {
+        format!(
+            "Chunk {}/{} — {} rows (of {} in source, evenly spread):\n{}",
+            index + 1,
+            total_chunks,
+            k,
+            total,
+            lines.join("\n")
+        )
+    }
+}
+
+/// Majority merge (>= half of the calls), keep first-seen description.
+/// Used for the self-consistency calls of ONE prompt/chunk.
+fn majority_merge(sets: &[Vec<Value>]) -> Vec<Value> {
+    if sets.len() == 1 {
+        return sets[0].clone();
+    }
+    let need = (sets.len() + 1) / 2;
+    let mut counts: std::collections::HashMap<String, usize> = Default::default();
+    let mut desc: std::collections::HashMap<String, String> = Default::default();
+    for set in sets {
+        for l in set {
+            let name = l.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if name.is_empty() {
+                continue;
+            }
+            *counts.entry(name.clone()).or_insert(0) += 1;
+            desc.entry(name.clone()).or_insert_with(||
+                l.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string());
+        }
+    }
+    let mut out: Vec<Value> = counts
+        .into_iter()
+        .filter(|(_, c)| *c >= need)
+        .map(|(name, _)| json!({ "label": name, "description": desc.get(&name).cloned().unwrap_or_default() }))
+        .collect();
+    out.sort_by(|a, b| a["label"].as_str().cmp(&b["label"].as_str()));
+    out
+}
+
+/// Union merge: rare labels must survive even if a majority merge would drop
+/// them. Used across chunk results and for discovery-batch labels.
+fn union_merge(base: Vec<Value>, extra: Vec<Value>) -> Vec<Value> {
+    let mut merged = base;
+    let mut seen: std::collections::BTreeSet<String> = merged
+        .iter()
+        .filter_map(|l| l.get("label").and_then(|v| v.as_str()).map(String::from))
+        .collect();
+    for l in extra {
+        let name = l.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if !name.is_empty() && seen.insert(name.clone()) {
+            merged.push(l);
+        }
+    }
+    merged.sort_by(|a, b| a["label"].as_str().cmp(&b["label"].as_str()));
+    merged
 }
 
 /// `POST /api/imports/{source_id}/suggest-labels/preview` — render the exact
@@ -1517,7 +1757,52 @@ pub async fn suggest_labels_preview(
         .map(|p| p.num_ctx)
         .unwrap_or(8192);
     let prompt = build_suggest_prompt(&state, &source_id, &body, num_ctx)?;
-    Ok(Json(json!({ "system": prompt.system, "user": prompt.user })))
+    let pcfg = crate::pipeline_config::PipelineConfig::load(&state.data_dir);
+    let mode = body
+        .chunk_mode
+        .clone()
+        .unwrap_or_else(|| pcfg.suggest.chunk_mode.clone());
+    let chunk_tokens = body.chunk_tokens.unwrap_or(pcfg.suggest.chunk_tokens);
+    let chunk_max_calls = body.chunk_max_calls.unwrap_or(pcfg.suggest.chunk_max_calls);
+    let mut analysis = if mode == "off" {
+        // Single-call analysis from the rendered prompt (legacy mode).
+        let cpt = crate::pipeline_config::CHARS_PER_TOKEN as usize;
+        let est = (prompt.system.chars().count() + prompt.user.chars().count()) / cpt + 1;
+        let calls = if body.self_consistency { 3 } else { 1 };
+        let mut warnings = Vec::new();
+        if est > num_ctx as usize {
+            warnings.push(format!(
+                "Prompt ≈{est} tokens exceeds the provider context window (num_ctx={num_ctx})."
+            ));
+        }
+        json!({
+            "applicable": true,
+            "calls": calls,
+            "chunks": [{"i": 1, "rows": prompt.sampled_rows, "chars": prompt.user.chars().count(), "est_tokens": est}],
+            "chunks_total": 1,
+            "sampled": prompt.sampled_rows < prompt.total_rows,
+            "est_tokens_per_call_max": est,
+            "est_tokens_total": est * calls,
+            "warnings": warnings,
+        })
+    } else {
+        plan_suggest_chunks(
+            &prompt.all_rows,
+            prompt.global_chars,
+            chunk_tokens,
+            chunk_max_calls,
+            num_ctx,
+            body.self_consistency,
+        )
+        .to_json()
+    };
+    analysis["mode"] = json!(mode);
+    Ok(Json(json!({
+        "system": prompt.system,
+        "user": prompt.user,
+        "user_template": prompt.user_template,
+        "analysis": analysis,
+    })))
 }
 
 /// `POST /api/imports/{source_id}/suggest-labels` — LLM proposals for the
@@ -1561,17 +1846,107 @@ pub async fn suggest_labels(
     let label_field = prompt.label_field;
     let label_guessed = prompt.label_guessed;
 
-    let messages = vec![
-        json!({ "role": "system", "content": system }),
-        json!({ "role": "user", "content": user }),
-    ];
+    // Chunk settings: request wins over the pipeline config defaults.
+    let pcfg = crate::pipeline_config::PipelineConfig::load(&state.data_dir);
+    let mode = body
+        .chunk_mode
+        .clone()
+        .unwrap_or_else(|| pcfg.suggest.chunk_mode.clone());
+    let chunk_tokens = body.chunk_tokens.unwrap_or(pcfg.suggest.chunk_tokens);
+    let chunk_max_calls = body.chunk_max_calls.unwrap_or(pcfg.suggest.chunk_max_calls);
+    let chunked = mode != "off";
+    // Chunk mode covers ALL rows; the legacy sample count only applies off.
+    let sampled_rows = if chunked { total_rows } else { sampled_rows };
+
     let calls = if body.self_consistency { 3 } else { 1 };
     let mut all_labels: Vec<Vec<Value>> = Vec::new();
     let mut content = String::new();
-    for _ in 0..calls {
-        content = crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
-        if let Some(parsed) = extract_json(&content) {
-            all_labels.push(normalize_label_proposals(&parsed));
+    let mut calls_made = 0usize;
+    let mut chunks_total = 0usize;
+    let mut chunks_sampled = false;
+    let mut chunks_failed = 0usize;
+
+    if !chunked {
+        // ---- Legacy path (mode "off"): behavior identical to before
+        // prompt-chunking existed — main call(s) + discovery batches. ----
+        let messages = vec![
+            json!({ "role": "system", "content": system }),
+            json!({ "role": "user", "content": user }),
+        ];
+        for _ in 0..calls {
+            calls_made += 1;
+            content = crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
+            if let Some(parsed) = extract_json(&content) {
+                all_labels.push(normalize_label_proposals(&parsed));
+            }
+        }
+    } else {
+        // ---- Chunk path (mode "auto"/"on") ----
+        let plan = plan_suggest_chunks(
+            &all_rows,
+            prompt.global_chars,
+            chunk_tokens,
+            chunk_max_calls,
+            provider.num_ctx,
+            body.self_consistency,
+        );
+        chunks_total = plan.chunks_total;
+        chunks_sampled = plan.sampled;
+        if !plan.applicable {
+            // No flat rows: single call with the rendered prompt (excerpt).
+            let messages = vec![
+                json!({ "role": "system", "content": system }),
+                json!({ "role": "user", "content": user }),
+            ];
+            for _ in 0..calls {
+                calls_made += 1;
+                content = crate::routes::assistant::call_model_once(&state, &provider, &messages).await?;
+                if let Some(parsed) = extract_json(&content) {
+                    all_labels.push(normalize_label_proposals(&parsed));
+                }
+            }
+            chunks_total = 1;
+        } else {
+            // Template: edited override wins; without a {rows} placeholder the
+            // rows section is appended (render_chunk_user).
+            let template = body
+                .user_override
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&prompt.user_template);
+            let n_chunks = plan.chunks.len();
+            for (ci, chunk) in plan.chunks.iter().enumerate() {
+                let rows_section = chunk_rows_section(&all_rows, chunk, ci, n_chunks);
+                let user_text = render_chunk_user(template, &rows_section);
+                let messages = vec![
+                    json!({ "role": "system", "content": system }),
+                    json!({ "role": "user", "content": user_text }),
+                ];
+                // Self-consistency applies WITHIN one chunk (majority there);
+                // the union happens ACROSS chunks below.
+                let mut chunk_sets: Vec<Vec<Value>> = Vec::new();
+                for _ in 0..calls {
+                    calls_made += 1;
+                    match crate::routes::assistant::call_model_once(&state, &provider, &messages).await {
+                        Ok(c) => {
+                            content = c;
+                            match extract_json(&content) {
+                                Some(parsed) => chunk_sets.push(normalize_label_proposals(&parsed)),
+                                None => chunks_failed += 1,
+                            }
+                        }
+                        Err(_) => chunks_failed += 1, // best-effort, reported below
+                    }
+                }
+                if !chunk_sets.is_empty() {
+                    all_labels.push(majority_merge(&chunk_sets));
+                }
+            }
+            if all_labels.is_empty() && !plan.chunks.is_empty() {
+                return Err(ApiError(coach_core::CoreError::InvalidQuery(
+                    "all chunk calls failed — no label proposals produced".into(),
+                )));
+            }
         }
     }
 
@@ -1582,7 +1957,7 @@ pub async fn suggest_labels(
     let mut batches_total = 0usize;
     let mut batches_sampled = false;
     let mut batches_failed = 0usize;
-    if !all_rows.is_empty() {
+    if !chunked && !all_rows.is_empty() {
         let total_chars: usize = all_rows.iter().map(|r| serde_json::to_string(r).map(|s| s.len()).unwrap_or(0)).sum();
         if total_chars > include_budget {
             let batch_size = (include_budget / 2).max(2000);
@@ -1635,49 +2010,24 @@ pub async fn suggest_labels(
             truncate_text(&content, 120)
         ))));
     }
-    // Majority merge (>= half of the calls), keep first-seen description.
-    let labels = if all_labels.len() == 1 {
-        all_labels.pop().unwrap()
+    // Merge: off mode majorities the self-consistency calls of the single
+    // prompt; chunk mode unions the per-chunk results (the majority already
+    // happened within each chunk). Discovery batches union in for off mode.
+    let labels = if chunked {
+        union_merge(Vec::new(), all_labels.concat())
     } else {
-        let need = (all_labels.len() + 1) / 2;
-        let mut counts: std::collections::HashMap<String, usize> = Default::default();
-        let mut desc: std::collections::HashMap<String, String> = Default::default();
-        for set in &all_labels {
-            for l in set {
-                let name = l.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                if name.is_empty() { continue; }
-                *counts.entry(name.clone()).or_insert(0) += 1;
-                desc.entry(name.clone()).or_insert_with(||
-                    l.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string());
-            }
-        }
-        let mut out: Vec<Value> = counts.into_iter()
-            .filter(|(_, c)| *c >= need)
-            .map(|(name, _)| json!({ "label": name, "description": desc.get(&name).cloned().unwrap_or_default() }))
-            .collect();
-        out.sort_by(|a, b| a["label"].as_str().cmp(&b["label"].as_str()));
-        out
+        majority_merge(&all_labels)
     };
-    // Union-merge batch (chunk) labels: rare labels must survive even if the
-    // majority merge would drop them.
     let batch_calls = batches_called;
-    let mut merged = labels;
-    {
-        let mut seen: std::collections::BTreeSet<String> = merged
-            .iter()
-            .filter_map(|l| l.get("label").and_then(|v| v.as_str()).map(String::from))
-            .collect();
-        for l in batch_labels {
-            let name = l.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if !name.is_empty() && seen.insert(name.clone()) {
-                merged.push(l);
-            }
-        }
-        merged.sort_by(|a, b| a["label"].as_str().cmp(&b["label"].as_str()));
-    }
+    let merged = union_merge(labels, batch_labels);
     Ok(Json(json!({
         "labels": merged,
         "calls": calls,
+        "calls_made": calls_made,
+        "chunk_mode": mode,
+        "chunks_total": chunks_total,
+        "chunks_sampled": chunks_sampled,
+        "chunks_failed": chunks_failed,
         "batch_calls": batch_calls,
         "batches_total": batches_total,
         "batches_sampled": batches_sampled,
@@ -2290,6 +2640,57 @@ mod tests {
         let keys = ev["keys"].as_array().unwrap();
         assert!(keys.iter().all(|k| k["key"] != "E00" && k["key"] != "E01"));
         assert!(keys.iter().any(|k| k["key"] == "bfo_class"));
+    }
+
+    #[test]
+    fn chunk_plan_spreads_and_estimates_deterministically() {
+        let rows: Vec<Value> = (0..36)
+            .map(|i| json!({"i": i, "text": "x".repeat(2000)}))
+            .collect();
+        // global 4000 chars, chunk budget 2000 tokens = 8000 chars
+        // -> rows budget 4000 chars -> ~2 rows/chunk -> many chunks, capped to 6 spread
+        let plan = plan_suggest_chunks(&rows, 4000, 2000, 6, 8192, false);
+        assert!(plan.applicable);
+        assert!(plan.chunks_total > 6);
+        assert!(plan.sampled);
+        assert_eq!(plan.chunks.len(), 6);
+        assert_eq!(plan.calls, 6);
+        // first and last row covered by the spread
+        assert!(plan.chunks.first().unwrap().row_indices.contains(&0));
+        assert!(plan.chunks.last().unwrap().row_indices.contains(&35));
+        assert!(plan.est_tokens_per_call_max > 0);
+        assert!(plan.est_tokens_total >= plan.est_tokens_per_call_max);
+        assert!(plan.warnings.is_empty());
+    }
+
+    #[test]
+    fn chunk_plan_self_consistency_multiplies_calls() {
+        let rows: Vec<Value> = (0..10).map(|i| json!({"i": i})).collect();
+        let plan = plan_suggest_chunks(&rows, 100, 8000, 6, 8192, true);
+        assert_eq!(plan.calls, plan.chunks.len() * 3);
+    }
+
+    #[test]
+    fn chunk_plan_warns_when_exceeding_context_window() {
+        let rows: Vec<Value> = (0..10)
+            .map(|i| json!({"i": i, "text": "x".repeat(2000)}))
+            .collect();
+        // tiny num_ctx -> the estimate must produce a warning
+        let plan = plan_suggest_chunks(&rows, 1000, 100_000, 6, 1000, false);
+        assert!(!plan.warnings.is_empty());
+    }
+
+    #[test]
+    fn chunk_plan_not_applicable_without_rows() {
+        let plan = plan_suggest_chunks(&[], 1000, 2000, 6, 8192, false);
+        assert!(!plan.applicable);
+        assert!(!plan.warnings.is_empty());
+    }
+
+    #[test]
+    fn render_chunk_user_replaces_or_appends_rows() {
+        assert_eq!(render_chunk_user("A {rows} B", "R"), "A R B");
+        assert_eq!(render_chunk_user("A", "R"), "A\n\nR");
     }
 
     #[test]

@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { api, type DataRun, type DataRunStage, type DataSession, type SourceDoc } from "../api/client";
 import CodeEditor from "../components/CodeEditor";
 import HelpBubble from "../components/HelpBubble";
-import { PromptPreviewDetails, usePromptPreview } from "../components/PromptPreview";
+import { PromptAnalysisLine, PromptPreviewDetails, usePromptPreview } from "../components/PromptPreview";
 import PromptChatBox from "../components/PromptChatBox";
 import ReviewDeck from "../components/ReviewDeck";
 import { itemStatusBadge, shortDate, statusBadge } from "../format";
@@ -510,6 +510,9 @@ type RunConfig = {
   examplesPerLabel: number;
   useFieldMappingInLabels: boolean;
   useFieldMapping: boolean;
+  labelChunkMode: string;
+  labelChunkTokens: number;
+  labelChunkMaxCalls: number;
 };
 
 const DEFAULT_CONFIG: RunConfig = {
@@ -539,6 +542,9 @@ const DEFAULT_CONFIG: RunConfig = {
   examplesPerLabel: 8,
   useFieldMappingInLabels: true,
   useFieldMapping: true,
+  labelChunkMode: "off",
+  labelChunkTokens: 8000,
+  labelChunkMaxCalls: 6,
   labelPrompt: "",
   strictLabels: true,
   aiLimit: 0,
@@ -1366,6 +1372,9 @@ export default function DataRuns() {
     provider_id: cfg.providerId,
     self_consistency: selfConsistency,
     use_mapping: cfg.useFieldMapping && cfg.useFieldMappingInLabels,
+    chunk_mode: cfg.labelChunkMode,
+    chunk_tokens: cfg.labelChunkTokens,
+    chunk_max_calls: cfg.labelChunkMaxCalls,
     file_analysis: cfg.useFileAnalysis && cfg.fileAnalysis ? cfg.fileAnalysis : undefined,
     context: {
       run_id: runId ?? "",
@@ -1388,7 +1397,8 @@ export default function DataRuns() {
   const labelPreview = usePromptPreview({
     endpoint: cfg.sourceId && labelMode === "llm" ? `/api/imports/${cfg.sourceId}/suggest-labels/preview` : null,
     buildBody: suggestBody,
-    deps: [cfg.sourceId, cfg.providerId, cfg.labelPrompt, cfg.targetComponent, cfg.targetMode, cfg.exampleTypes, cfg.useFieldMappingInLabels, cfg.useFieldMapping, cfg.useFileAnalysis, cfg.fileAnalysis, mapping.text, mapping.label, mapping.referenceFields, labelMode, runId],
+    analyzeAlways: true,
+    deps: [cfg.sourceId, cfg.providerId, cfg.labelPrompt, cfg.targetComponent, cfg.targetMode, cfg.exampleTypes, cfg.useFieldMappingInLabels, cfg.useFieldMapping, cfg.useFileAnalysis, cfg.fileAnalysis, mapping.text, mapping.label, mapping.referenceFields, labelMode, runId, cfg.labelChunkMode, cfg.labelChunkTokens, cfg.labelChunkMaxCalls, selfConsistency],
   });
 
   const fetchLabelProposals = async () => {
@@ -1430,7 +1440,10 @@ export default function DataRuns() {
         ].join("\n"),
         assistantText: typeof data.raw === "string" ? data.raw : JSON.stringify(data.labels ?? []),
       }));
-      setActionNote(`Label suggestions loaded (${data.labels?.length ?? 0} proposal(s), ${data.sampled_rows ?? 0} sample rows)`);
+      const chunkInfo = Number(data.chunks_total) > 1
+        ? ` · ${data.calls_made ?? data.calls} calls over ${data.chunks_total} chunks${data.chunks_sampled ? " (spread-capped)" : ""}${Number(data.chunks_failed) > 0 ? ` · ${data.chunks_failed} failed` : ""}`
+        : "";
+      setActionNote(`Label suggestions loaded (${data.labels?.length ?? 0} proposal(s), ${data.sampled_rows ?? 0} sample rows)${chunkInfo}`);
       // Auto-check: validate suggestions against the source vocabulary immediately.
       void runVocabCheck((Array.isArray(data.labels) ? data.labels : []).map((p: { label: string }) => p.label));
     } catch (e) {
@@ -1900,6 +1913,9 @@ export default function DataRuns() {
         if (fileDefaults.use_file_analysis !== undefined) merged.useFileAnalysis = Boolean(fileDefaults.use_file_analysis);
         if (fileDefaults.use_field_mapping_in_labels !== undefined) merged.useFieldMappingInLabels = Boolean(fileDefaults.use_field_mapping_in_labels);
         if (fileDefaults.use_field_mapping !== undefined) merged.useFieldMapping = Boolean(fileDefaults.use_field_mapping);
+        if (fileDefaults.chunk_mode !== undefined) merged.labelChunkMode = String(fileDefaults.chunk_mode);
+        if (fileDefaults.chunk_tokens !== undefined) merged.labelChunkTokens = Number(fileDefaults.chunk_tokens);
+        if (fileDefaults.chunk_max_calls !== undefined) merged.labelChunkMaxCalls = Number(fileDefaults.chunk_max_calls);
         if (fileDefaults.examples_per_label !== undefined) merged.examplesPerLabel = Number(fileDefaults.examples_per_label);
         if (!detail || !Array.isArray(detail.stages)) {
           setCfg(merged);
@@ -1970,6 +1986,9 @@ export default function DataRuns() {
       examplesPerLabel: "output_settings",
       useFieldMappingInLabels: "processing",
       useFieldMapping: "processing",
+      labelChunkMode: "processing",
+      labelChunkTokens: "processing",
+      labelChunkMaxCalls: "processing",
       targetComponent: "output_settings",
       targetMode: "output_settings",
       targetArchitecture: "output_settings",
@@ -1996,6 +2015,9 @@ export default function DataRuns() {
     if (key === "useFileAnalysis") snake.use_file_analysis = value;
     if (key === "useFieldMappingInLabels") snake.use_field_mapping_in_labels = value;
     if (key === "useFieldMapping") snake.use_field_mapping = value;
+    if (key === "labelChunkMode") snake.chunk_mode = value;
+    if (key === "labelChunkTokens") snake.chunk_tokens = value;
+    if (key === "labelChunkMaxCalls") snake.chunk_max_calls = value;
     if (key === "examplesPerLabel") snake.examples_per_label = value;
     if (key === "targetComponent" || key === "targetMode" || key === "targetArchitecture") {
       snake.target_schema = {
@@ -2376,6 +2398,9 @@ export default function DataRuns() {
           use_file_analysis: cfg.useFileAnalysis,
           use_field_mapping_in_labels: cfg.useFieldMappingInLabels,
           use_field_mapping: cfg.useFieldMapping,
+          chunk_mode: cfg.labelChunkMode,
+          chunk_tokens: cfg.labelChunkTokens,
+          chunk_max_calls: cfg.labelChunkMaxCalls,
           strict_labels: cfg.strictLabels,
           limit: cfg.aiLimit,
           model: cfg.modelOverride,
@@ -2444,6 +2469,9 @@ export default function DataRuns() {
     if (values.use_file_analysis !== undefined) next.useFileAnalysis = Boolean(values.use_file_analysis);
     if (values.use_field_mapping_in_labels !== undefined) next.useFieldMappingInLabels = Boolean(values.use_field_mapping_in_labels);
     if (values.use_field_mapping !== undefined) next.useFieldMapping = Boolean(values.use_field_mapping);
+    if (values.chunk_mode !== undefined) next.labelChunkMode = String(values.chunk_mode);
+    if (values.chunk_tokens !== undefined) next.labelChunkTokens = Number(values.chunk_tokens);
+    if (values.chunk_max_calls !== undefined) next.labelChunkMaxCalls = Number(values.chunk_max_calls);
     if (values.examples_per_label !== undefined) next.examplesPerLabel = Number(values.examples_per_label);
     if (values.target_schema !== undefined) {
       const t = values.target_schema as
@@ -3539,7 +3567,7 @@ export default function DataRuns() {
                       >
                         {labelBusy ? "Analyzing source…" : "Get label suggestions"}
                       </button>
-                      <label style={{ display: "flex", gap: 6, alignItems: "center" }} title="3 calls, merged by majority vote for stable vocabularies">
+                      <label style={{ display: "flex", gap: 6, alignItems: "center" }} title="3 calls per prompt/chunk, merged by majority vote within each chunk for stable vocabularies">
                         <input
                           type="checkbox"
                           checked={selfConsistency}
@@ -3550,15 +3578,66 @@ export default function DataRuns() {
                     </div>
                   )}
                   {labelMode === "llm" && (
+                    <>
+                      <div className="field-row" style={{ gap: 10, marginTop: 6, flexWrap: "wrap", alignItems: "center" }}>
+                        <label style={{ display: "flex", gap: 6, alignItems: "center" }} title="off: legacy single call with spread sample + discovery batches. auto: single call when all rows fit the chunk budget, else chunk calls. on: always chunk at the chunk size (smaller contexts per call).">
+                          <span className="stat-label" style={{ margin: 0 }}>Prompt chunking</span>
+                          <select
+                            className="select"
+                            value={cfg.labelChunkMode}
+                            onChange={(e) => updateAndPersist("labelChunkMode", e.target.value)}
+                            style={{ width: 300, maxWidth: "100%" }}
+                          >
+                            <option value="off">off — legacy (sample + discovery batches)</option>
+                            <option value="auto">auto — single call when rows fit, else chunks</option>
+                            <option value="on">on — always chunk at chunk size</option>
+                          </select>
+                        </label>
+                        <label style={{ display: "flex", gap: 6, alignItems: "center" }} title="Chunk size in tokens (≈4 chars/token). Large values allowed — the ceiling is the provider context window, checked in the analysis below.">
+                          <span className="stat-label" style={{ margin: 0 }}>Chunk size (tokens)</span>
+                          <input
+                            className="input"
+                            type="number"
+                            min={500}
+                            step={500}
+                            value={cfg.labelChunkTokens}
+                            disabled={cfg.labelChunkMode === "off"}
+                            onChange={(e) => updateAndPersist("labelChunkTokens", Math.max(500, Number(e.target.value) || 500))}
+                            style={{ width: 110 }}
+                          />
+                        </label>
+                        <label style={{ display: "flex", gap: 6, alignItems: "center" }} title="Max chunk calls per run; more chunks are even-spread capped (first/last included). Self-consistency multiplies calls per chunk.">
+                          <span className="stat-label" style={{ margin: 0 }}>Max calls</span>
+                          <input
+                            className="input"
+                            type="number"
+                            min={1}
+                            max={50}
+                            value={cfg.labelChunkMaxCalls}
+                            disabled={cfg.labelChunkMode === "off"}
+                            onChange={(e) => updateAndPersist("labelChunkMaxCalls", Math.min(50, Math.max(1, Number(e.target.value) || 1)))}
+                            style={{ width: 80 }}
+                          />
+                        </label>
+                        <span className="stat-label">Merge: union (deterministic)</span>
+                      </div>
+                      {cfg.sourceId && <PromptAnalysisLine analysis={labelPreview.analysis} />}
+                    </>
+                  )}
+                  {labelMode === "llm" && (
                     <PromptPreviewDetails
                       open={labelPreview.open}
                       onOpenChange={labelPreview.setOpen}
-                      description="Rendered from the current settings (source, mapping checkbox, user prompt) via the preview endpoint — no model call. Edits are sent as overrides with &quot;Get label suggestions&quot;."
+                      description={cfg.labelChunkMode === "off"
+                        ? "Rendered from the current settings (source, mapping checkbox, user prompt) via the preview endpoint — no model call. Edits are sent as overrides with &quot;Get label suggestions&quot;."
+                        : "Chunk mode: template with {rows} — the placeholder is replaced with the rows of each chunk call (without the placeholder the rows section is appended). Edits are sent as overrides with &quot;Get label suggestions&quot;.}"}
                       warning={!cfg.sourceId ? "Select a source in card 1 to render the preview." : null}
                       loading={labelPreview.loading}
                       hasPreview={labelPreview.preview !== null}
                       systemValue={labelPreview.override?.system ?? labelPreview.preview?.system ?? ""}
-                      userValue={labelPreview.override?.user ?? labelPreview.preview?.user ?? ""}
+                      userValue={cfg.labelChunkMode === "off"
+                        ? (labelPreview.override?.user ?? labelPreview.preview?.user ?? "")
+                        : (labelPreview.override?.user ?? labelPreview.preview?.userTemplate ?? "")}
                       onSystemChange={(v) =>
                         labelPreview.setOverride((prev) => ({
                           system: v,
