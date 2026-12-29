@@ -249,6 +249,17 @@ fn builtin_prompts() -> Vec<SavedPrompt> {
         overridden: false,
     });
 
+    // 11) Label-discovery batch calls (suggest-labels map-reduce).
+    out.push(SavedPrompt {
+        id: "builtin-discover-labels".into(),
+        name: "Label discovery batches (fixed)".into(),
+        scope: "system".into(),
+        purpose: "Pipeline: 4 Data Processing, 4.2 Label Strategy. System prompt of the batch calls that discover distinct label values in rows that did not fit into the main suggest-labels prompt.".into(),
+        content: crate::routes::assistant::DISCOVER_LABELS_SYSTEM.to_string(),
+        updated_at: String::new(),
+        overridden: false,
+    });
+
     out
 }
 

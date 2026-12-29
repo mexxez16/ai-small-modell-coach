@@ -1590,3 +1590,8 @@ pub const ANALYZE_CHUNK_SYSTEM: &str = r#"You are a data analyst. Summarize this
 /// System prompt for the reduce step of the whole-file LLM analysis
 /// (analyze-file): merges the per-chunk summaries into the file analysis.
 pub const ANALYZE_REDUCE_SYSTEM: &str = r#"You are a data analyst. Below are per-chunk summaries of ONE data file. Produce the overall file analysis: format, schema (fields + roles), label vocabulary candidates with counts, hierarchy/reference fields, data-quality issues, and a recommended field mapping. Plain text with short sections."#;
+
+
+/// System prompt for the label-discovery batch calls (suggest-labels
+/// map-reduce over the rows that did not fit into the main prompt).
+pub const DISCOVER_LABELS_SYSTEM: &str = r#"You are a Machine Learning Engineer. Below are rows from a data file. List every DISTINCT label value you observe in the label field of these rows. Respond ONLY with JSON: {"labels": [{"label": "…", "description": "…"}]} using the exact verbatim spelling."#;

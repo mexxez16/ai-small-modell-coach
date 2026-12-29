@@ -1055,7 +1055,7 @@ fn excerpt_strategic(content: &str, budget: usize) -> String {
 /// Per-key evidence for the LLM mapping suggestion — ONE walk over the tree
 /// producing value type, distinct count, average value length and sample
 /// values per key. `sample_cap` comes from pipeline_config (schema_sample_cap).
-fn schema_evidence(root: &Value, sample_cap: usize) -> Value {
+fn schema_evidence(rows: &[Value], sample_cap: usize) -> Value {
     struct Acc {
         distinct: std::collections::BTreeSet<String>,
         types: std::collections::BTreeSet<&'static str>,
@@ -1102,7 +1102,12 @@ fn schema_evidence(root: &Value, sample_cap: usize) -> Value {
         }
     }
     let mut acc: std::collections::HashMap<String, Acc> = Default::default();
-    walk(root, &mut acc);
+    // Evidence from the ROW objects only — walking the whole root would
+    // surface container keys (entity ids like "E00" of a dict-of-entities)
+    // as schema keys.
+    for r in rows {
+        walk(r, &mut acc);
+    }
     let mut keys: Vec<Value> = acc
         .into_iter()
         .map(|(k, a)| {
@@ -1173,6 +1178,31 @@ fn sample_rows_for_prompt(all_rows: &[Value], include_budget: usize) -> (Vec<Val
     (rows, included)
 }
 
+/// Cap a sequence to `max` items keeping an EVEN SPREAD across the whole
+/// sequence (first and last always included) instead of a prefix — a prefix
+/// cap would never show the tail of large files to the model.
+/// Returns (kept, total_before_cap, sampled).
+fn spread_cap<T: Clone>(items: &[T], max: usize) -> (Vec<T>, usize, bool) {
+    let total = items.len();
+    if total <= max {
+        return (items.to_vec(), total, false);
+    }
+    if max == 0 {
+        return (Vec::new(), total, true);
+    }
+    if max == 1 {
+        return (vec![items[total - 1].clone()], total, true);
+    }
+    let mut idx: Vec<usize> = (0..max).map(|i| i * (total - 1) / (max - 1)).collect();
+    idx[max - 1] = total - 1;
+    idx.dedup();
+    (
+        idx.into_iter().map(|i| items[i].clone()).collect(),
+        total,
+        true,
+    )
+}
+
 /// Split row objects into rendered chunks that each fit `chunk_size` chars.
 /// When more than `max_chunks` chunks result, `max_chunks` evenly spaced
 /// chunks are kept (first and last always included, so the view still spans
@@ -1198,14 +1228,8 @@ fn chunk_rows(all_rows: &[Value], chunk_size: usize, max_chunks: usize) -> (Vec<
     if !cur.is_empty() {
         chunks.push((cur, cur_rows));
     }
-    let total = chunks.len();
-    if total <= max_chunks {
-        return (chunks, total, false);
-    }
-    let mut idx: Vec<usize> = (0..max_chunks).map(|i| i * total / max_chunks).collect();
-    idx[max_chunks - 1] = total - 1;
-    let sampled: Vec<(String, usize)> = idx.into_iter().map(|i| chunks[i].clone()).collect();
-    (sampled, total, true)
+    // Cap with the shared spread utility (even spread, first/last included).
+    spread_cap(&chunks, max_chunks)
 }
 
 /// Append the optional LLM file analysis (Pre-Processing, card 2) to a user
@@ -1554,6 +1578,10 @@ pub async fn suggest_labels(
     // Map-reduce over the rows that did NOT fit into the main prompt
     // (chunking): one call per batch, union-merged into the proposals.
     let mut batch_labels: Vec<Value> = Vec::new();
+    let mut batches_called = 0usize;
+    let mut batches_total = 0usize;
+    let mut batches_sampled = false;
+    let mut batches_failed = 0usize;
     if !all_rows.is_empty() {
         let total_chars: usize = all_rows.iter().map(|r| serde_json::to_string(r).map(|s| s.len()).unwrap_or(0)).sum();
         if total_chars > include_budget {
@@ -1573,17 +1601,30 @@ pub async fn suggest_labels(
             if !cur.is_empty() {
                 batches.push(cur);
             }
-            let batch_sys = "You are a Machine Learning Engineer. Below are rows from a data file. List every DISTINCT label value you observe in the label field of these rows. Respond ONLY with JSON: {\"labels\": [{\"label\": \"…\", \"description\": \"…\"}]} using the exact verbatim spelling.";
-            for batch in batches.into_iter().take(6) {
+            let batch_sys = crate::routes::prompts::builtin_content(
+                "builtin-discover-labels",
+                crate::routes::assistant::DISCOVER_LABELS_SYSTEM.to_string(),
+            );
+            // Spread the batch calls across the whole file instead of taking
+            // a prefix — labels that only occur in late rows must be found.
+            let (kept_batches, total, sampled) = spread_cap(&batches, 6);
+            batches_total = total;
+            batches_sampled = sampled;
+            for batch in &kept_batches {
+                batches_called += 1;
                 let lines = batch.iter().map(|r| format!("- {}", serde_json::to_string(r).unwrap_or_default())).collect::<Vec<_>>().join("\n");
                 let bmessages = vec![
                     json!({ "role": "system", "content": batch_sys }),
                     json!({ "role": "user", "content": format!("Rows:\n{lines}") }),
                 ];
-                if let Ok(bcontent) = crate::routes::assistant::call_model_once(&state, &provider, &bmessages).await {
-                    if let Some(parsed) = extract_json(&bcontent) {
-                        batch_labels.extend(normalize_label_proposals(&parsed));
-                    }
+                // Best-effort: failed batches are counted and reported in the
+                // response instead of being swallowed silently.
+                match crate::routes::assistant::call_model_once(&state, &provider, &bmessages).await {
+                    Ok(bcontent) => match extract_json(&bcontent) {
+                        Some(parsed) => batch_labels.extend(normalize_label_proposals(&parsed)),
+                        None => batches_failed += 1,
+                    },
+                    Err(_) => batches_failed += 1,
                 }
             }
         }
@@ -1619,7 +1660,7 @@ pub async fn suggest_labels(
     };
     // Union-merge batch (chunk) labels: rare labels must survive even if the
     // majority merge would drop them.
-    let batch_calls = if batch_labels.is_empty() { 0 } else { 1 };
+    let batch_calls = batches_called;
     let mut merged = labels;
     {
         let mut seen: std::collections::BTreeSet<String> = merged
@@ -1638,6 +1679,9 @@ pub async fn suggest_labels(
         "labels": merged,
         "calls": calls,
         "batch_calls": batch_calls,
+        "batches_total": batches_total,
+        "batches_sampled": batches_sampled,
+        "batches_failed": batches_failed,
         "sampled_rows": sampled_rows,
         "total_rows": total_rows,
         "provider": provider.name,
@@ -1719,8 +1763,8 @@ fn build_mapping_llm_prompts(
 ) -> (String, String, Value, usize) {
     let root: Value = serde_json::from_str(doc_content).unwrap_or(Value::Null);
     let pcfg = crate::pipeline_config::PipelineConfig::load(data_dir);
-    let evidence = schema_evidence(&root, pcfg.schema_sample_cap());
     let rows = collect_rows(&root);
+    let evidence = schema_evidence(&rows, pcfg.schema_sample_cap());
     let budget = pcfg.mapping.excerpt_budget;
     let excerpt = excerpt_strategic(doc_content, budget);
     let system = crate::routes::prompts::builtin_content("builtin-suggest-mapping", crate::routes::assistant::SUGGEST_MAPPING_SYSTEM.to_string());
@@ -1810,8 +1854,10 @@ pub async fn suggest_mapping_llm_preview(
 }
 
 /// `POST /api/imports/{source_id}/analyze-file` — M6: optional LLM analysis of
-/// the whole file in Pre-Processing. The file is chunked (chunk size from pipeline config, max 8
-/// chunks), each chunk summarized, then a reduce call produces the overall
+/// the whole file in Pre-Processing. The file is chunked (chunk size from
+/// pipeline config); when more than 8 chunks result, 8 evenly spread chunks
+/// (first/last included) are summarized and the response flags `sampled`.
+/// Each chunk is summarized, then a reduce call produces the overall
 /// analysis. Map-reduce so the LLM sees the whole file even when it exceeds
 /// the context window.
 #[derive(Debug, Deserialize)]
@@ -1836,43 +1882,44 @@ pub async fn analyze_file(
         let root: Value = serde_json::from_str(&doc.content).unwrap_or(Value::Null);
         collect_rows(&root)
     };
-    // Chunk: rows when present, else plain char chunks.
-    let chunks: Vec<String> = if !rows.is_empty() {
-        let mut out: Vec<String> = Vec::new();
-        let mut cur = String::new();
-        for r in &rows {
-            let line = format!("- {}", serde_json::to_string(r).unwrap_or_default());
-            if cur.len() + line.len() > pcfg.mapping.analysis_chunk_chars && !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-            }
-            cur.push_str(&line);
-            cur.push('\n');
-        }
-        if !cur.is_empty() {
-            out.push(cur);
-        }
-        out
+    // Chunk: rows when present (chunk_rows spreads evenly when capped),
+    // else plain char chunks capped with the same spread utility. A prefix
+    // cap would never show the tail of large files to the model.
+    const MAX_ANALYSIS_CHUNKS: usize = 8;
+    let (chunks, total_chunks, sampled): (Vec<String>, usize, bool) = if !rows.is_empty() {
+        let (kept, total, sampled) =
+            chunk_rows(&rows, pcfg.mapping.analysis_chunk_chars, MAX_ANALYSIS_CHUNKS);
+        (kept.into_iter().map(|(text, _)| text).collect(), total, sampled)
     } else {
         let text = &doc.content;
-        let mut out: Vec<String> = Vec::new();
+        let mut all: Vec<String> = Vec::new();
         let mut start = 0usize;
-        while start < text.len() && out.len() < 8 {
+        while start < text.len() {
             let end = (start + pcfg.mapping.analysis_chunk_chars).min(text.len());
-            out.push(text[start..end].to_string());
+            all.push(text[start..end].to_string());
             start = end;
         }
-        out
+        spread_cap(&all, MAX_ANALYSIS_CHUNKS)
     };
     let chunk_sys = crate::routes::prompts::builtin_content("builtin-analyze-chunk", crate::routes::assistant::ANALYZE_CHUNK_SYSTEM.to_string());
     let mut summaries: Vec<String> = Vec::new();
-    for chunk in chunks.iter().take(8) {
+    let mut failed_chunks = 0usize;
+    for chunk in &chunks {
         let messages = vec![
             json!({ "role": "system", "content": chunk_sys }),
             json!({ "role": "user", "content": chunk.clone() }),
         ];
-        if let Ok(text) = crate::routes::assistant::call_model_once(&state, &provider, &messages).await {
-            summaries.push(text);
+        // Best-effort map step: failed chunks are counted and reported in
+        // the response instead of being swallowed silently.
+        match crate::routes::assistant::call_model_once(&state, &provider, &messages).await {
+            Ok(text) => summaries.push(text),
+            Err(_) => failed_chunks += 1,
         }
+    }
+    if summaries.is_empty() && !chunks.is_empty() {
+        return Err(ApiError(coach_core::CoreError::InvalidQuery(
+            "all analysis chunks failed — no file analysis produced".into(),
+        )));
     }
     let reduce_sys = crate::routes::prompts::builtin_content("builtin-analyze-reduce", crate::routes::assistant::ANALYZE_REDUCE_SYSTEM.to_string());
     let reduce_user = summaries
@@ -1889,6 +1936,9 @@ pub async fn analyze_file(
     Ok(Json(json!({
         "summary": summary,
         "chunks": chunks.len(),
+        "total_chunks": total_chunks,
+        "sampled": sampled,
+        "failed_chunks": failed_chunks,
         "chunk_summaries": summaries,
         "system": reduce_sys,
     })))
@@ -2213,12 +2263,12 @@ mod tests {
             .map(|i| json!({ "label": format!("value-{i}"), "count": i }))
             .collect();
         let root = json!({ "rows": rows });
-        let ev = schema_evidence(&root, 20);
+        let row_values = collect_rows(&root);
+        let ev = schema_evidence(&row_values, 20);
         let keys = ev["keys"].as_array().unwrap();
-        // "label" + "count" + the top-level "rows" (array) key.
-        assert_eq!(keys.len(), 3);
-        let rows_key = keys.iter().find(|k| k["key"] == "rows").unwrap();
-        assert_eq!(rows_key["type"], "array");
+        // "label" + "count" — container keys ("rows") no longer appear.
+        assert_eq!(keys.len(), 2);
+        assert!(keys.iter().all(|k| k["key"] != "rows"));
         let label = keys.iter().find(|k| k["key"] == "label").unwrap();
         assert_eq!(label["type"], "string");
         assert_eq!(label["distinct"], 30);
@@ -2227,6 +2277,35 @@ mod tests {
         let num = keys.iter().find(|k| k["key"] == "count").unwrap();
         assert_eq!(num["type"], "number");
         assert_eq!(num["distinct"], 0);
+    }
+
+    #[test]
+    fn schema_evidence_ignores_container_keys_of_dict_of_entities() {
+        let root = json!({ "entities": {
+            "E00": { "bfo_class": "Entity", "definition": "x" },
+            "E01": { "bfo_class": "Process", "definition": "y" }
+        }});
+        let rows = collect_rows(&root);
+        let ev = schema_evidence(&rows, 20);
+        let keys = ev["keys"].as_array().unwrap();
+        assert!(keys.iter().all(|k| k["key"] != "E00" && k["key"] != "E01"));
+        assert!(keys.iter().any(|k| k["key"] == "bfo_class"));
+    }
+
+    #[test]
+    fn spread_cap_keeps_even_spread_with_first_and_last() {
+        let items: Vec<usize> = (0..100).collect();
+        let (kept, total, sampled) = spread_cap(&items, 8);
+        assert_eq!(total, 100);
+        assert!(sampled);
+        assert_eq!(kept.len(), 8);
+        assert_eq!(kept.first(), Some(&0));
+        assert_eq!(kept.last(), Some(&99));
+        // no-op when under the cap
+        let (kept2, total2, sampled2) = spread_cap(&items[..5], 8);
+        assert_eq!(kept2.len(), 5);
+        assert_eq!(total2, 5);
+        assert!(!sampled2);
     }
 
     #[test]
