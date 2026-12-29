@@ -77,6 +77,27 @@ pub fn default_num_ctx_pub() -> u32 {
     default_num_ctx()
 }
 
+/// Public wrapper for the sampling-temperature default.
+pub fn default_temperature_pub() -> f32 {
+    default_temperature()
+}
+
+/// API-key protection (rule adapted from Overgraph UI): a bearer key only
+/// goes to https:// or loopback hosts.
+pub fn base_allows_key(base: &str) -> bool {
+    let b = base.trim();
+    if b.starts_with("https://") {
+        return true;
+    }
+    let after = b.split_once("://").map(|(_, r)| r).unwrap_or(b);
+    let host = if let Some(rest) = after.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        after.split(['/', ':']).next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
 impl Provider {
     /// Effective context window for the configured model: the per-model
     /// entry wins, then the provider-level num_ctx (default 8192).

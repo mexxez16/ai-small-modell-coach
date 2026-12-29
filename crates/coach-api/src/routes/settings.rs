@@ -10,6 +10,17 @@ use serde_json::json;
 
 use serde::Serialize;
 
+/// Deserialize helper for patch semantics: distinguishes "absent" (keep the
+/// stored value) from "null" (clear it) — absent → None, null → Some(None),
+/// value → Some(Some(v)).
+fn de_double_option<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Ok(Some(<Option<T> as serde::Deserialize>::deserialize(d)?))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct UpsertProvider {
     /// Present for updates; absent creates a new provider.
@@ -34,20 +45,26 @@ pub struct UpsertProvider {
     pub send_num_ctx: Option<bool>,
     #[serde(default)]
     pub temperature: Option<f32>,
-    #[serde(default)]
-    pub max_tokens: Option<u32>,
-    #[serde(default)]
-    pub top_p: Option<f32>,
-    /// Vibe CLI: --approval-policy (empty clears).
-    #[serde(default)]
-    pub approval_policy: Option<String>,
-    /// Vibe CLI: --thinking (empty clears).
-    #[serde(default)]
-    pub thinking: Option<String>,
+    #[serde(default, deserialize_with = "de_double_option")]
+    pub max_tokens: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "de_double_option")]
+    pub top_p: Option<Option<f32>>,
+    /// Vibe CLI: --approval-policy (absent keeps, null/empty clears).
+    #[serde(default, deserialize_with = "de_double_option")]
+    pub approval_policy: Option<Option<String>>,
+    /// Vibe CLI: --thinking (absent keeps, null/empty clears).
+    #[serde(default, deserialize_with = "de_double_option")]
+    pub thinking: Option<Option<String>>,
 }
 
 pub async fn list_providers(State(state): State<AppState>) -> Json<serde_json::Value> {
-    Json(json!({"providers": state.provider_store.list(true)}))
+    Json(json!({
+        "providers": state.provider_store.list(true),
+        "defaults": {
+            "num_ctx": crate::providers::default_num_ctx_pub(),
+            "temperature": ((crate::providers::default_temperature_pub() as f64 * 100.0).round() / 100.0),
+        },
+    }))
 }
 
 pub async fn upsert_provider(
@@ -76,9 +93,13 @@ pub async fn upsert_provider(
             existing.model = body.model.filter(|m| !m.is_empty());
             existing.api_key = body.api_key.filter(|k| !k.is_empty() && !k.ends_with('…'));
             if let Some(n) = body.num_ctx {
-                existing.num_ctx = n;
+                // 0 is never a meaningful window; clamp to keep divisors safe.
+                existing.num_ctx = n.max(1);
             }
-            if let Some(mc) = body.model_contexts {
+            if let Some(mut mc) = body.model_contexts {
+                for v in mc.values_mut() {
+                    *v = (*v).max(1);
+                }
                 existing.model_contexts = mc;
             }
             if let Some(f) = body.send_num_ctx {
@@ -87,18 +108,29 @@ pub async fn upsert_provider(
             if let Some(t) = body.temperature {
                 existing.temperature = t;
             }
-            existing.max_tokens = body.max_tokens;
-            existing.top_p = body.top_p;
-            existing.approval_policy = body.approval_policy.clone().filter(|s| !s.is_empty());
-            existing.thinking = body.thinking.clone().filter(|s| !s.is_empty());
+            if let Some(v) = body.max_tokens {
+                existing.max_tokens = v;
+            }
+            if let Some(v) = body.top_p {
+                existing.top_p = v;
+            }
+            if let Some(v) = &body.approval_policy {
+                existing.approval_policy = v.clone().filter(|s| !s.is_empty());
+            }
+            if let Some(v) = &body.thinking {
+                existing.thinking = v.clone().filter(|s| !s.is_empty());
+            }
             existing
         }
         _ => {
             let mut p = new_provider(body.name, kind, body.base_url, body.api_key, body.model);
             if let Some(n) = body.num_ctx {
-                p.num_ctx = n;
+                p.num_ctx = n.max(1);
             }
-            if let Some(mc) = body.model_contexts {
+            if let Some(mut mc) = body.model_contexts {
+                for v in mc.values_mut() {
+                    *v = (*v).max(1);
+                }
                 p.model_contexts = mc;
             }
             if let Some(f) = body.send_num_ctx {
@@ -107,10 +139,18 @@ pub async fn upsert_provider(
             if let Some(t) = body.temperature {
                 p.temperature = t;
             }
-            p.max_tokens = body.max_tokens;
-            p.top_p = body.top_p;
-            p.approval_policy = body.approval_policy.clone().filter(|s| !s.is_empty());
-            p.thinking = body.thinking.clone().filter(|s| !s.is_empty());
+            if let Some(v) = body.max_tokens {
+                p.max_tokens = v;
+            }
+            if let Some(v) = body.top_p {
+                p.top_p = v;
+            }
+            if let Some(v) = &body.approval_policy {
+                p.approval_policy = v.clone().filter(|s| !s.is_empty());
+            }
+            if let Some(v) = &body.thinking {
+                p.thinking = v.clone().filter(|s| !s.is_empty());
+            }
             p
         }
     };
@@ -165,6 +205,14 @@ pub async fn test_provider(
                 .base_url
                 .clone()
                 .unwrap_or_else(|| "https://api.mistral.ai/v1".into());
+            if let Some(key) = provider.api_key.as_deref() {
+                if !key.is_empty() && !key.ends_with('…') && !crate::providers::base_allows_key(&base) {
+                    return Ok(Json(json!({
+                        "ok": false,
+                        "detail": format!("refusing to send the API key to a non-https, non-localhost base_url: {base}"),
+                    })));
+                }
+            }
             let url = format!("{}/models", base.trim_end_matches('/'));
             let mut request = state.http_client.get(&url);
             if let Some(key) = provider.api_key.as_deref() {
@@ -219,7 +267,13 @@ pub async fn list_provider_models(
                         .map(|h| std::path::PathBuf::from(h).join(".vibe"))
                         .unwrap_or_else(|_| std::path::PathBuf::from(".vibe"))
                 });
-            let text = std::fs::read_to_string(home.join("model_catalog_cache.json")).unwrap_or_default();
+            let catalog_path = home.join("model_catalog_cache.json");
+            let text = std::fs::read_to_string(&catalog_path).map_err(|_| {
+                ApiError(coach_core::CoreError::NotFound(format!(
+                    "vibe model catalog not found: {} (run vibe once to create it)",
+                    catalog_path.display()
+                )))
+            })?;
             let mut models: Vec<serde_json::Value> = Vec::new();
             if let Ok(root) = serde_json::from_str::<serde_json::Value>(&text) {
                 if let Some(entries) = root.as_object() {
@@ -266,6 +320,13 @@ pub async fn list_provider_models(
                 .base_url
                 .clone()
                 .unwrap_or_else(|| "https://api.mistral.ai/v1".into());
+            if let Some(key) = provider.api_key.as_deref() {
+                if !key.is_empty() && !key.ends_with('…') && !crate::providers::base_allows_key(&base) {
+                    return Err(ApiError(coach_core::CoreError::InvalidQuery(format!(
+                        "refusing to send the API key to a non-https, non-localhost base_url: {base}"
+                    ))));
+                }
+            }
             let url = format!("{}/models", base.trim_end_matches('/'));
             let mut request = state.http_client.get(&url);
             if let Some(key) = provider.api_key.as_deref() {
@@ -314,23 +375,32 @@ pub async fn list_provider_models(
             // Ollama best-effort context windows via the native /api/show.
             let is_ollama = base.contains(":11434");
             let native = base.trim_end_matches('/').trim_end_matches("/v1").to_string();
-            let mut models: Vec<serde_json::Value> = Vec::new();
-            for mid in ids.iter().take(25) {
-                let mut num_ctx: Option<u32> = None;
-                if is_ollama {
-                    let show = state
-                        .http_client
-                        .post(format!("{native}/api/show"))
-                        .json(&serde_json::json!({"name": mid}));
-                    if let Ok(Ok(resp)) =
-                        tokio::time::timeout(std::time::Duration::from_secs(4), show.send()).await
-                    {
+            let capped: Vec<String> = ids.iter().take(25).cloned().collect();
+            // Query context windows in parallel — sequential calls could take
+            // up to 25 × 4s worst case.
+            let mut contexts: Vec<Option<u32>> = vec![None; capped.len()];
+            if is_ollama {
+                let shows = capped.iter().map(|mid| {
+                    let client = state.http_client.clone();
+                    let url = format!("{native}/api/show");
+                    let body = serde_json::json!({"name": mid});
+                    async move {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(4),
+                            client.post(url).json(&body).send(),
+                        )
+                        .await
+                    }
+                });
+                let results = futures_util::future::join_all(shows).await;
+                for (i, res) in results.into_iter().enumerate() {
+                    if let Ok(Ok(resp)) = res {
                         if let Ok(v) = resp.json::<serde_json::Value>().await {
                             if let Some(params) = v.get("parameters").and_then(|p| p.as_str()) {
                                 for line in params.lines() {
                                     let mut it = line.split_whitespace();
                                     if it.next() == Some("num_ctx") {
-                                        num_ctx = it.next().and_then(|n| n.parse::<u32>().ok());
+                                        contexts[i] = it.next().and_then(|n| n.parse::<u32>().ok());
                                         break;
                                     }
                                 }
@@ -338,12 +408,16 @@ pub async fn list_provider_models(
                         }
                     }
                 }
-                models.push(serde_json::json!({
+            }
+            let models: Vec<serde_json::Value> = capped
+                .iter()
+                .zip(contexts.iter())
+                .map(|(mid, num_ctx)| serde_json::json!({
                     "id": mid,
                     "label": mid,
                     "num_ctx": num_ctx,
-                }));
-            }
+                }))
+                .collect();
             Ok(Json(serde_json::json!({
                 "models": models,
                 "source": if is_ollama { "ollama_models+show" } else { "openai_models" },

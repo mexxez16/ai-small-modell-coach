@@ -922,6 +922,7 @@ export default function DataRuns() {
   const [sessions, setSessions] = useState<DataSession[]>([]);
   const [sources, setSources] = useState<SourceDoc[]>([]);
   const [providers, setProviders] = useState<Array<{ id: string; name: string; kind: string }>>([]);
+  const [providerDefaults, setProviderDefaults] = useState({ num_ctx: 8192 });
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [sessionFilter, setSessionFilter] = useState("");
@@ -1106,12 +1107,12 @@ export default function DataRuns() {
     const prov = providers.find((p) => p.id === cfg.providerId) as
       | { num_ctx?: number; model?: string | null; model_contexts?: Record<string, number> }
       | undefined;
-    const numCtx = (prov?.model && prov.model_contexts?.[prov.model]) || prov?.num_ctx || 8192;
+    const numCtx = (prov?.model && prov.model_contexts?.[prov.model]) || prov?.num_ctx || providerDefaults.num_ctx;
     fetch(`/api/imports/${cfg.sourceId}/file-stats?num_ctx=${numCtx}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => setFileStats(d))
       .catch(() => setFileStats(null));
-  }, [cfg.sourceId, cfg.providerId, providers]);
+  }, [cfg.sourceId, cfg.providerId, providers, providerDefaults]);
   const [fileAnalysisBusy, setFileAnalysisBusy] = useState(false);
   const analyzeFile = async () => {
     if (!cfg.sourceId || !cfg.providerId || fileAnalysisBusy) return;
@@ -1871,7 +1872,10 @@ export default function DataRuns() {
   useEffect(() => {
     void refresh();
     api.listSources().then(setSources).catch(() => {});
-    api.listProviders().then((d) => setProviders((d.providers ?? []) as never)).catch(() => {});
+    api.listProviders().then((d) => {
+      setProviders((d.providers ?? []) as never);
+      if (d.defaults) setProviderDefaults({ num_ctx: d.defaults.num_ctx });
+    }).catch(() => {});
   }, [refresh]);
 
   // Step configs boot from the run's stages; when a run is selected AND the

@@ -266,7 +266,10 @@ export const api = {
     request<{ id: string; status: string }>("GET", `/api/workers/${id}/health`),
   stopWorker: (id: string) => request<void>("DELETE", `/api/workers/${id}`),
   listProviders: () =>
-    request<{ providers: Provider[] }>("GET", "/api/settings/providers"),
+    request<{ providers: Provider[]; defaults?: { num_ctx: number; temperature: number } }>(
+      "GET",
+      "/api/settings/providers",
+    ),
   upsertProvider: (provider: Partial<Provider> & { name: string; kind: Provider["kind"] }) =>
     request<{ provider: Provider }>("POST", "/api/settings/providers", provider),
   deleteProvider: (id: string) =>

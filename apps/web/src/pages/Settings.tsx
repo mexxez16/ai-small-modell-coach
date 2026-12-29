@@ -306,6 +306,7 @@ function ProviderForm({
 
 export default function Settings() {
   const [providers, setProviders] = useState<Provider[]>([]);
+  const [defaults, setDefaults] = useState({ num_ctx: 8192, temperature: 0.2 });
   const [editing, setEditing] = useState<FormState | null>(null);
   const [testResult, setTestResult] = useState<Record<string, string>>({});
   const [workers, setWorkers] = useState<RenderWorker[]>([]);
@@ -320,6 +321,7 @@ export default function Settings() {
       setError(null);
       const [p, w] = await Promise.all([api.listProviders(), api.listWorkers()]);
       setProviders(p.providers);
+      if (p.defaults) setDefaults(p.defaults);
       setWorkers(w);
       const vibe = await api.getVibeSettings();
       setVibeModel(vibe.active_model ?? "");
@@ -417,7 +419,9 @@ export default function Settings() {
           <div className="field-row">
             <button
               className="button button-primary"
-              onClick={() => setEditing({ ...EMPTY_FORM })}
+              onClick={() =>
+                setEditing({ ...EMPTY_FORM, num_ctx: defaults.num_ctx, temperature: defaults.temperature })
+              }
             >
               Add provider
             </button>
@@ -468,9 +472,9 @@ export default function Settings() {
                         base_url: provider.base_url ?? "",
                         api_key: "",
                         model: provider.model ?? "",
-                        num_ctx: provider.num_ctx ?? 8192,
+                        num_ctx: provider.num_ctx ?? defaults.num_ctx,
                         send_num_ctx: provider.send_num_ctx ?? false,
-                        temperature: provider.temperature ?? 0.2,
+                        temperature: provider.temperature ?? defaults.temperature,
                         max_tokens: provider.max_tokens?.toString() ?? "",
                         top_p: provider.top_p?.toString() ?? "",
                         model_contexts_text: formatContexts(provider.model_contexts ?? {}),

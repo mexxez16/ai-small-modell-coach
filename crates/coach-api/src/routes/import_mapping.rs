@@ -1807,7 +1807,7 @@ pub async fn suggest_labels_preview(
         .provider_store
         .get(&body.provider_id)
         .map(|p| p.effective_num_ctx())
-        .unwrap_or(8192);
+        .unwrap_or(crate::providers::default_num_ctx_pub());
     let prompt = build_suggest_prompt(&state, &source_id, &body, num_ctx)?;
     let pcfg = crate::pipeline_config::PipelineConfig::load(&state.data_dir);
     let mode = body
@@ -2185,7 +2185,7 @@ pub async fn file_stats(
         });
     }
     let pcfg = crate::pipeline_config::PipelineConfig::load(&state.data_dir);
-    let num_ctx = q.num_ctx.unwrap_or(8192);
+    let num_ctx = q.num_ctx.unwrap_or(crate::providers::default_num_ctx_pub());
     let cf = crate::pipeline_config::context_fit(&doc.content, num_ctx, &pcfg);
     Ok(Json(json!({
         "file": doc.name,
@@ -2309,7 +2309,7 @@ pub async fn suggest_mapping_llm_preview(
         .as_ref()
         .and_then(|id| state.provider_store.get(id))
         .map(|p| p.effective_num_ctx())
-        .unwrap_or(8192);
+        .unwrap_or(crate::providers::default_num_ctx_pub());
     let cpt = crate::pipeline_config::CHARS_PER_TOKEN as usize;
     let system_est = system.chars().count() / cpt + 1;
     let user_est = user.chars().count() / cpt + 1;

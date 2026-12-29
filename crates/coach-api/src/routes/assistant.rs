@@ -836,6 +836,21 @@ async fn call_vibe_once(
             transcript.push_str(&format!("{role}: {content}\n\n"));
         }
     }
+    // Resolve the system-prompt transport BEFORE building the command: prefer
+    // --system-prompt-file; if the temp write fails, prepend the system text
+    // to the transcript instead of dropping it silently.
+    let mut sys_file: Option<std::path::PathBuf> = None;
+    let mut sys_arg: Option<String> = None;
+    if !system_text.is_empty() {
+        let path = std::env::temp_dir().join(format!("coach-vibe-system-{}.md", coach_core::model::new_id()));
+        match std::fs::write(&path, &system_text) {
+            Ok(()) => {
+                sys_arg = Some(path.display().to_string());
+                sys_file = Some(path);
+            }
+            Err(_) => transcript.push_str(&format!("system: {system_text}\n\n")),
+        }
+    }
     let dir = state.workspace_dir.clone();
     let mut inner = vec![
         state.vibe_bin(),
@@ -856,14 +871,9 @@ async fn call_vibe_once(
         inner.push("--thinking".to_string());
         inner.push(t.to_string());
     }
-    let mut sys_file: Option<std::path::PathBuf> = None;
-    if !system_text.is_empty() {
-        let path = std::env::temp_dir().join(format!("coach-vibe-system-{}.md", coach_core::model::new_id()));
-        if std::fs::write(&path, &system_text).is_ok() {
-            inner.push("--system-prompt-file".to_string());
-            inner.push(path.display().to_string());
-            sys_file = Some(path);
-        }
+    if let Some(a) = sys_arg {
+        inner.push("--system-prompt-file".to_string());
+        inner.push(a);
     }
     // Sandbox gate: only local agent-CLI providers (kind vibe today) AND only
     // when the box sandbox resolved to mode "on". HTTP providers never reach
@@ -890,8 +900,8 @@ async fn call_vibe_once(
     command
         .current_dir(dir)
         .stdin(std::process::Stdio::null());
-    let output = match command.output().await {
-        Ok(o) => o,
+    let output_result: Result<std::process::Output, ApiError> = match command.output().await {
+        Ok(o) => Ok(o),
         Err(_e) if use_sandbox => {
             // box could not be spawned (e.g. vanished between probe and spawn):
             // fall back to the direct call once, unchanged behavior.
@@ -899,13 +909,15 @@ async fn call_vibe_once(
             for a in &inner[1..] { c.arg(a); }
             c.current_dir(state.workspace_dir.clone())
                 .stdin(std::process::Stdio::null());
-            c.output().await.map_err(|e| ApiError(coach_core::CoreError::Io(e)))?
+            c.output().await.map_err(|e| ApiError(coach_core::CoreError::Io(e)))
         }
-        Err(e) => return Err(ApiError(coach_core::CoreError::Io(e))),
+        Err(e) => Err(ApiError(coach_core::CoreError::Io(e))),
     };
+    // Clean up the temp system-prompt file on EVERY path.
     if let Some(p) = &sys_file {
         let _ = std::fs::remove_file(p);
     }
+    let output = output_result?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(ApiError(coach_core::CoreError::InvalidQuery(format!(
@@ -931,22 +943,6 @@ pub(crate) struct ModelReply {
     pub usage: Option<ModelUsage>,
 }
 
-/// API-key protection (same rule as Overgraph UI): a bearer key only goes to
-/// https:// or loopback hosts.
-fn base_allows_key(base: &str) -> bool {
-    let b = base.trim();
-    if b.starts_with("https://") {
-        return true;
-    }
-    let after = b.split_once("://").map(|(_, r)| r).unwrap_or(b);
-    let host = if let Some(rest) = after.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        after.split(['/', ':']).next().unwrap_or("")
-    };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
-}
-
 /// One non-streaming chat completion against the given provider. Sampling
 /// parameters come from the provider profile; the effective num_ctx is sent
 /// as `options.num_ctx` when the provider opted in (Ollama/llama.cpp).
@@ -965,7 +961,7 @@ pub(crate) async fn call_model_once_full(
         .clone()
         .unwrap_or_else(|| "https://api.mistral.ai/v1".into());
     if let Some(key) = provider.api_key.as_deref() {
-        if !key.is_empty() && !key.ends_with('…') && !base_allows_key(&base) {
+        if !key.is_empty() && !key.ends_with('…') && !crate::providers::base_allows_key(&base) {
             return Err(ApiError(coach_core::CoreError::InvalidQuery(format!(
                 "refusing to send the API key to a non-https, non-localhost base_url: {base}"
             ))));
