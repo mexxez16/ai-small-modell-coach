@@ -1444,12 +1444,19 @@ pub struct AnnotateRequest {
     /// Labels in `notes` markieren (User-Entscheidung, Karte 4).
     #[serde(default)]
     pub strict_labels: Option<bool>,
+    /// Items per LLM call. Default 8; 1 = legacy one-call-per-item.
+    /// Items missing from a batch response (or a failed batch call) fall
+    /// back to individual calls, so a bad batch never loses items.
+    #[serde(default)]
+    pub batch_size: Option<usize>,
 }
 
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct AnnotateResponse {
     pub annotated: usize,
     pub failed: usize,
+    /// Number of LLM calls made (batching reduces this vs. item count).
+    pub calls: usize,
     pub errors: Vec<String>,
 }
 
@@ -1487,12 +1494,17 @@ pub async fn annotate_items(
 
 /// Shared annotation engine used by the HTTP handler and by data-run
 /// `ai_annotate` stages.
+///
+/// Calls are BATCHED: `batch_size` items per LLM call (default 8, 1 =
+/// legacy one-call-per-item). A batch call classifies all its items in one
+/// prompt; items missing from the model's response — or all items of a
+/// failed batch call — fall back to individual calls, so a bad batch never
+/// loses items. Results are written as draft annotations (actor
+/// `ai:<provider>`); items NEVER jump straight to approved.
 pub async fn annotate_items_core(
     state: AppState,
     body: AnnotateRequest,
 ) -> Result<AnnotateResponse, CoreError> {
-    use coach_core::model::{DataItemHistory, DataItemStatus};
-
     let provider = state.provider_store.get(&body.provider_id).ok_or_else(|| {
         coach_core::CoreError::InvalidQuery(format!("unknown provider {}", body.provider_id))
     })?;
@@ -1512,22 +1524,22 @@ pub async fn annotate_items_core(
         });
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
 
+    let batch_size = body.batch_size.unwrap_or(8).max(1);
+    let strict = body.strict_labels.unwrap_or(true);
+
     let mut annotated = 0usize;
     let mut failed = 0usize;
-    let mut errors = Vec::new();
+    let mut calls = 0usize;
+    let mut errors: Vec<String> = Vec::new();
 
-    for item_id in body.item_ids.iter() {
-        // Find the item across datasets (small scale; curation workbench).
-        let datasets = match state.storage.list_datasets() {
-            Ok(d) => d,
-            Err(e) => {
-                failed += 1;
-                errors.push(format!("storage: {e}"));
-                continue;
-            }
-        };
+    // Resolve all items once (the legacy loop re-scanned every dataset per
+    // item — O(items × datasets × items)).
+    let datasets = state.storage.list_datasets()?;
+    let mut groups: std::collections::BTreeMap<String, Vec<DataItem>> =
+        std::collections::BTreeMap::new();
+    for item_id in &body.item_ids {
         let mut found: Option<DataItem> = None;
-        for d in datasets {
+        for d in &datasets {
             if let Ok(items) = state.storage.list_data_items(&d.id, None) {
                 if let Some(item) = items.into_iter().find(|i| &i.id == item_id) {
                     found = Some(item);
@@ -1535,32 +1547,23 @@ pub async fn annotate_items_core(
                 }
             }
         }
-        let Some(item) = found else {
-            failed += 1;
-            errors.push(format!("item {item_id} not found"));
-            continue;
-        };
-        // Pair items carry no text — compose the triple surface so the LLM
-        // call has something to classify instead of failing.
-        let text = item.input_fields.text.clone().or_else(|| {
-            let (s, p, o) = (
-                item.input_fields.subject.as_deref()?,
-                item.input_fields.predicate.as_deref()?,
-                item.input_fields.object.as_deref()?,
-            );
-            Some(format!("{} {} {}", s, p, o))
-        });
-        let Some(text) = text else {
-            failed += 1;
-            errors.push(format!("item {item_id} has no text"));
-            continue;
-        };
+        match found {
+            Some(item) => groups.entry(item.dataset_id.clone()).or_default().push(item),
+            None => {
+                failed += 1;
+                errors.push(format!("item {item_id} not found"));
+            }
+        }
+    }
 
+    // One group per dataset: a batch call carries ONE vocabulary, and the
+    // vocabulary is inferred per dataset (the normal case for stages and
+    // the curation workbench).
+    for (dataset_id, items) in groups {
         let label_list = if body.labels.is_empty() {
-            // Infer the label space from the dataset (all distinct labels).
             let mut labels: Vec<String> = state
                 .storage
-                .list_data_items(&item.dataset_id, None)
+                .list_data_items(&dataset_id, None)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|i| i.label)
@@ -1572,243 +1575,423 @@ pub async fn annotate_items_core(
             body.labels.clone()
         };
         if label_list.is_empty() {
-            failed += 1;
-            errors.push(format!(
-                "item {item_id}: no labels known and none supplied"
-            ));
+            for item in &items {
+                failed += 1;
+                errors.push(format!("item {}: no labels known and none supplied", item.id));
+            }
             continue;
         }
 
-        let instruction = if body.instruction.trim().is_empty() {
-            // New-style template (has {output_format}): render run-level
-            // placeholders now; {labels}/{text} are replaced per item below.
-            // A saved override wins over the builtin template.
-            let tpl = crate::routes::prompts::builtin_content(
-                "builtin-annotate-default",
-                crate::routes::prompts::ANNOTATE_DEFAULT_TEMPLATE.to_string(),
-            );
-            if tpl.contains("{output_format}") {
-                let mode = if body.multi_label { "multi_label" } else { "single_label" };
-                let out_fmt = if body.multi_label {
-                    "Respond ONLY with a JSON object: {\"labels\": [\"<all applicable labels from the vocabulary>\"], \"reasoning\": \"<one short sentence>\"}. A label applies only if the item's text supports it."
-                } else {
-                    "Respond ONLY with a JSON object: {\"label\": \"<exactly one label from the vocabulary>\", \"reasoning\": \"<one short sentence>\"}. Choose the single best-fitting label."
-                };
-                tpl.replace("{run_id}", body.run_id.as_deref().unwrap_or("-"))
-                    .replace("{target_component}", body.target_component.as_deref().unwrap_or("textcat"))
-                    .replace("{target_mode}", mode)
-                    .replace("{output_format}", out_fmt)
-            } else {
-                tpl
-            }
-        } else {
-            body.instruction.trim().to_string()
-        };
-        // New-style templates carry vocabulary/item sections themselves — no
-        // spec tail. Old templates keep the backward-compatible append below.
-        let is_structured_template = body.instruction.trim().is_empty()
-            && instruction.contains("## Item");
-        let has_labels_slot = instruction.contains("{labels}");
-        let has_text_slot = instruction.contains("{text}");
-        // Render supported placeholders INSIDE the user template. The fixed
-        // spec block below is appended ONLY for old-style templates.
-        let instruction = instruction
-            .replace("{labels}", &label_list.join(", "))
-            .replace("{text}", &text);
-        let spec_line = if body.multi_label {
-            "Respond with ONLY a JSON object: {\"labels\": [\"<label>\", ...], \"reasoning\": \"one short sentence\"}"
-        } else {
-            "Respond with ONLY a JSON object: {\"label\": \"<one label>\", \"reasoning\": \"one short sentence\"}"
-        };
-        let tail = if is_structured_template {
-            String::new()
-        } else if has_labels_slot && has_text_slot {
-            format!("\n\n{spec_line}")
-        } else {
-            format!(
-                "\n\nAllowed labels ({}):\n{}\n\nText (truncated at 4000 chars):\n{}\n\n{spec_line}",
-                if body.multi_label { "choose ALL that apply, output as JSON" } else { "choose exactly one, output as JSON" },
-                label_list.iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n"),
-                truncate_text(&text, 4000),
-            )
-        };
-        let prompt = format!("{instruction}{tail}");
-
-        // Vibe providers run via the CLI (same as the assistant chat) — the
-        // direct HTTP path below is OpenAI-compatible only.
-        let content = if provider.kind == crate::providers::ProviderKind::Vibe {
-            match crate::routes::assistant::call_model_once(&state, &provider, &[json!({"role": "user", "content": prompt})]).await {
-                Ok(c) => c,
-                Err(e) => {
+        // Items without any surface text cannot be classified. Pair items
+        // compose their triple surface so the call has something to read.
+        let mut classifiable: Vec<(DataItem, String)> = Vec::new();
+        for item in items {
+            let text = item.input_fields.text.clone().or_else(|| {
+                let (s, p, o) = (
+                    item.input_fields.subject.as_deref()?,
+                    item.input_fields.predicate.as_deref()?,
+                    item.input_fields.object.as_deref()?,
+                );
+                Some(format!("{} {} {}", s, p, o))
+            });
+            match text {
+                Some(t) => classifiable.push((item, t)),
+                None => {
                     failed += 1;
-                    errors.push(format!("item {item_id}: {}", e.0));
-                    continue;
+                    errors.push(format!("item {} has no text", item.id));
                 }
             }
-        } else {
-        let payload = json!({
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.0,
-        });
-        let mut req = state.http_client.post(&url).json(&payload);
-        if let Some(key) = provider.api_key.as_deref() {
-            if !key.is_empty() && !key.ends_with('…') {
-                req = req.bearer_auth(key);
-            }
         }
-        let response = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                failed += 1;
-                errors.push(format!("item {item_id}: provider unreachable: {e}"));
-                continue;
-            }
-        };
-        if !response.status().is_success() {
-            let status = response.status();
-            let detail = response.text().await.unwrap_or_default();
-            failed += 1;
-            errors.push(format!(
-                "item {item_id}: provider {status}: {}",
-                truncate_text(&detail, 200)
-            ));
-            continue;
-        }
-        let completion: Value = match response.json().await {
-            Ok(v) => v,
-            Err(e) => {
-                failed += 1;
-                errors.push(format!("item {item_id}: bad provider response: {e}"));
-                continue;
-            }
-        };
-        completion["choices"][0]["message"]["content"]
-            .as_str()
-            .unwrap_or("")
-            .to_string()
-        };
-        let Some(parsed) = extract_json(&content) else {
-            failed += 1;
-            errors.push(format!(
-                "item {item_id}: no JSON in model output: {}",
-                truncate_text(&content, 120)
-            ));
-            continue;
-        };
-        // Multi-label: {"labels": [...]} — every entry against the vocabulary;
-        // single-label: one label, exactly as before. strict_labels=false
-        // (User-Entscheidung in Karte 4) hält das Item fest und markiert
-        // unbekannte Labels in den Notes statt es zu verwerfen.
-        let strict = body.strict_labels.unwrap_or(true);
-        // Canonical label matching (coach_core::model::match_labels): model
-        // output is compared via label_key (case/separator-insensitive) and
-        // matched labels are stored in the VOCABULARY's verbatim form, so the
-        // dataset stays in one label space (storage is verbatim by design).
-        let (new_label, model_labels, unknown_labels) = if body.multi_label {
-            let chosen: Vec<String> = parsed
-                .get("labels")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|l| l.as_str())
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let (matched, unknown) = coach_core::model::match_labels(&chosen, &label_list);
-            let first = matched.first().cloned().unwrap_or_default();
-            (first, matched, unknown)
-        } else {
-            let one = parsed
-                .get("label")
-                .and_then(|l| l.as_str())
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default();
-            let (matched, unknown) = if one.is_empty() {
-                (Vec::new(), Vec::new())
-            } else {
-                coach_core::model::match_labels(&[one.clone()], &label_list)
-            };
-            // Matched: verbatim vocabulary form. Unmatched (non-strict mode
-            // only): the raw model string, flagged in the notes below.
-            let new_label = matched.first().cloned().unwrap_or_else(|| one.clone());
-            (new_label.clone(), vec![new_label], unknown)
-        };
-        let in_vocab = !new_label.is_empty() && unknown_labels.is_empty();
-        if strict && !in_vocab {
-            failed += 1;
-            let detail = if unknown_labels.is_empty() {
-                format!("model label \"{new_label}\" not in allowed labels")
-            } else {
-                format!(
-                    "model label(s) [{}] not in allowed labels",
-                    unknown_labels.join(", ")
-                )
-            };
-            errors.push(format!("item {item_id}: {detail}"));
-            continue;
-        }
-        if new_label.is_empty() {
-            failed += 1;
-            errors.push(format!("item {item_id}: model returned no usable label"));
-            continue;
-        }
-        let reasoning = parsed
-            .get("reasoning")
-            .and_then(|r| r.as_str())
-            .unwrap_or("")
-            .to_string();
 
-        let mut updated = item.clone();
-        let old_label = updated.label.clone();
-        let old_labels = updated.input_fields.labels.clone();
-        if updated.label != new_label
-            || !reasoning.is_empty()
-            || old_labels != model_labels
-            || !unknown_labels.is_empty()
-        {
-            updated.label = new_label.clone();
-            updated.input_fields.labels = model_labels.clone();
-            // Nicht-strikter Modus: unbekannte Labels bleiben drin, werden in
-            // den Notes für die Curation markiert. (Strikter Modus bricht
-            // oben bereits ab, bevor hier etwas verändert wird.)
-            let note = if reasoning.is_empty() {
-                format!("ai-annotated via provider {}", provider.name)
-            } else {
-                format!("ai-annotated via provider {}: {}", provider.name, reasoning)
-            };
-            updated.notes = Some(if unknown_labels.is_empty() {
-                note
-            } else {
-                format!(
-                    "{note} — unknown labels (not in vocabulary): {}",
-                    unknown_labels.join(", ")
-                )
-            });
-            updated.status = DataItemStatus::Raw; // draft: stays raw until review
-            updated.updated_at = now();
-            let actor = format!("ai:{}", provider.name);
-            state.storage.put_data_item(updated.clone())?;
-            state.storage.append_item_history(DataItemHistory {
-                id: new_id(),
-                item_id: updated.id.clone(),
-                timestamp: now(),
-                actor: actor.clone(),
-                field: "label".into(),
-                old_value: serde_json::to_value(old_label).unwrap_or(Value::Null),
-                new_value: serde_json::to_value(new_label).unwrap_or(Value::Null),
-            })?;
+        for chunk in classifiable.chunks(batch_size) {
+            if chunk.len() == 1 {
+                let (item, text) = &chunk[0];
+                let prompt = build_single_prompt(&body, text, &label_list);
+                match call_provider_once(&state, &provider, &model, &url, &prompt).await {
+                    Ok(content) => {
+                        calls += 1;
+                        match extract_json(&content) {
+                            Some(parsed) => {
+                                match apply_annotation(&state, item, &parsed, &label_list, body.multi_label, strict, &provider.name) {
+                                    Ok(()) => annotated += 1,
+                                    Err(e) => {
+                                        failed += 1;
+                                        errors.push(format!("item {}: {e}", item.id));
+                                    }
+                                }
+                            }
+                            None => {
+                                failed += 1;
+                                errors.push(format!(
+                                    "item {}: no JSON in model output: {}",
+                                    item.id,
+                                    truncate_text(&content, 120)
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        errors.push(format!("item {}: {e}", item.id));
+                    }
+                }
+                continue;
+            }
+
+            // Batch path: ONE call for the whole chunk.
+            let batch_prompt = build_batch_prompt(&body, chunk, &label_list);
+            let batch_result =
+                call_provider_once(&state, &provider, &model, &url, &batch_prompt).await;
+            calls += 1;
+            let mut covered: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+            match batch_result {
+                Ok(content) => {
+                    if let Some(parsed) = extract_json(&content) {
+                        if let Some(results) = parsed.get("results").and_then(|r| r.as_array()) {
+                            for entry in results {
+                                let Some(idx) = entry.get("index").and_then(|i| i.as_u64()) else {
+                                    continue;
+                                };
+                                let idx = idx as usize;
+                                if idx == 0 || idx > chunk.len() {
+                                    continue;
+                                }
+                                let (item, _) = &chunk[idx - 1];
+                                covered.insert(idx);
+                                match apply_annotation(&state, item, entry, &label_list, body.multi_label, strict, &provider.name) {
+                                    Ok(()) => annotated += 1,
+                                    Err(e) => {
+                                        failed += 1;
+                                        errors.push(format!("item {}: {e}", item.id));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if covered.len() < chunk.len() {
+                        errors.push(format!(
+                            "batch of {} items: model returned {} usable results — individual fallback for the rest",
+                            chunk.len(),
+                            covered.len()
+                        ));
+                    }
+                }
+                Err(e) => {
+                    errors.push(format!(
+                        "batch of {} items failed ({e}) — individual fallback for all",
+                        chunk.len()
+                    ));
+                }
+            }
+            // Fallback: individual calls for items the batch did not cover.
+            for (i, (item, text)) in chunk.iter().enumerate() {
+                if covered.contains(&(i + 1)) {
+                    continue;
+                }
+                let prompt = build_single_prompt(&body, text, &label_list);
+                match call_provider_once(&state, &provider, &model, &url, &prompt).await {
+                    Ok(content) => {
+                        calls += 1;
+                        match extract_json(&content) {
+                            Some(parsed) => {
+                                match apply_annotation(&state, item, &parsed, &label_list, body.multi_label, strict, &provider.name) {
+                                    Ok(()) => annotated += 1,
+                                    Err(e) => {
+                                        failed += 1;
+                                        errors.push(format!("item {}: {e}", item.id));
+                                    }
+                                }
+                            }
+                            None => {
+                                failed += 1;
+                                errors.push(format!(
+                                    "item {}: no JSON in model output: {}",
+                                    item.id,
+                                    truncate_text(&content, 120)
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        errors.push(format!("item {}: {e}", item.id));
+                    }
+                }
+            }
         }
-        annotated += 1;
     }
 
     Ok(AnnotateResponse {
         annotated,
         failed,
+        calls,
         errors,
     })
+}
+
+/// Apply one model result to an item: canonical label matching
+/// (coach_core::model::match_labels — matched labels are stored in the
+/// VOCABULARY's verbatim form), strict vocabulary check, audit history.
+/// Ok(()) = annotated (counted), Err(msg) = failed with a per-item message.
+fn apply_annotation(
+    state: &AppState,
+    item: &DataItem,
+    parsed: &Value,
+    label_list: &[String],
+    multi_label: bool,
+    strict: bool,
+    provider_name: &str,
+) -> Result<(), String> {
+    use coach_core::model::{DataItemHistory, DataItemStatus};
+
+    let (new_label, model_labels, unknown_labels) = if multi_label {
+        let chosen: Vec<String> = parsed
+            .get("labels")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|l| l.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let (matched, unknown) = coach_core::model::match_labels(&chosen, label_list);
+        let first = matched.first().cloned().unwrap_or_default();
+        (first, matched, unknown)
+    } else {
+        let one = parsed
+            .get("label")
+            .and_then(|l| l.as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let (matched, unknown) = if one.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            coach_core::model::match_labels(&[one.clone()], label_list)
+        };
+        // Matched: verbatim vocabulary form. Unmatched (non-strict mode
+        // only): the raw model string, flagged in the notes below.
+        let new_label = matched.first().cloned().unwrap_or_else(|| one.clone());
+        (new_label.clone(), vec![new_label], unknown)
+    };
+    let in_vocab = !new_label.is_empty() && unknown_labels.is_empty();
+    if strict && !in_vocab {
+        let detail = if unknown_labels.is_empty() {
+            format!("model label \"{new_label}\" not in allowed labels")
+        } else {
+            format!(
+                "model label(s) [{}] not in allowed labels",
+                unknown_labels.join(", ")
+            )
+        };
+        return Err(detail);
+    }
+    if new_label.is_empty() {
+        return Err("model returned no usable label".into());
+    }
+    let reasoning = parsed
+        .get("reasoning")
+        .and_then(|r| r.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let mut updated = item.clone();
+    let old_label = updated.label.clone();
+    let old_labels = updated.input_fields.labels.clone();
+    if updated.label != new_label
+        || !reasoning.is_empty()
+        || old_labels != model_labels
+        || !unknown_labels.is_empty()
+    {
+        updated.label = new_label.clone();
+        updated.input_fields.labels = model_labels.clone();
+        // Nicht-strikter Modus: unbekannte Labels bleiben drin, werden in
+        // den Notes für die Curation markiert. (Strikter Modus bricht
+        // oben bereits ab, bevor hier etwas verändert wird.)
+        let note = if reasoning.is_empty() {
+            format!("ai-annotated via provider {provider_name}")
+        } else {
+            format!("ai-annotated via provider {provider_name}: {reasoning}")
+        };
+        updated.notes = Some(if unknown_labels.is_empty() {
+            note
+        } else {
+            format!(
+                "{note} — unknown labels (not in vocabulary): {}",
+                unknown_labels.join(", ")
+            )
+        });
+        updated.status = DataItemStatus::Raw; // draft: stays raw until review
+        updated.updated_at = now();
+        let actor = format!("ai:{provider_name}");
+        state
+            .storage
+            .put_data_item(updated.clone())
+            .map_err(|e| format!("storage: {e}"))?;
+        state
+            .storage
+            .append_item_history(DataItemHistory {
+                id: new_id(),
+                item_id: updated.id.clone(),
+                timestamp: now(),
+                actor,
+                field: "label".into(),
+                old_value: serde_json::to_value(old_label).unwrap_or(Value::Null),
+                new_value: serde_json::to_value(new_label).unwrap_or(Value::Null),
+            })
+            .map_err(|e| format!("storage: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Prompt for one item (legacy path and batch fallback). Template logic
+/// unchanged from the pre-batch implementation.
+fn build_single_prompt(body: &AnnotateRequest, text: &str, label_list: &[String]) -> String {
+    let instruction = if body.instruction.trim().is_empty() {
+        // New-style template (has {output_format}): render run-level
+        // placeholders now; {labels}/{text} are replaced per item below.
+        // A saved override wins over the builtin template.
+        let tpl = crate::routes::prompts::builtin_content(
+            "builtin-annotate-default",
+            crate::routes::prompts::ANNOTATE_DEFAULT_TEMPLATE.to_string(),
+        );
+        if tpl.contains("{output_format}") {
+            let mode = if body.multi_label { "multi_label" } else { "single_label" };
+            let out_fmt = if body.multi_label {
+                "Respond ONLY with a JSON object: {\"labels\": [\"<all applicable labels from the vocabulary>\"], \"reasoning\": \"<one short sentence>\"}. A label applies only if the item's text supports it."
+            } else {
+                "Respond ONLY with a JSON object: {\"label\": \"<exactly one label from the vocabulary>\", \"reasoning\": \"<one short sentence>\"}. Choose the single best-fitting label."
+            };
+            tpl.replace("{run_id}", body.run_id.as_deref().unwrap_or("-"))
+                .replace("{target_component}", body.target_component.as_deref().unwrap_or("textcat"))
+                .replace("{target_mode}", mode)
+                .replace("{output_format}", out_fmt)
+        } else {
+            tpl
+        }
+    } else {
+        body.instruction.trim().to_string()
+    };
+    // New-style templates carry vocabulary/item sections themselves — no
+    // spec tail. Old templates keep the backward-compatible append below.
+    let is_structured_template = body.instruction.trim().is_empty() && instruction.contains("## Item");
+    let has_labels_slot = instruction.contains("{labels}");
+    let has_text_slot = instruction.contains("{text}");
+    // Render supported placeholders INSIDE the user template. The fixed
+    // spec block below is appended ONLY for old-style templates.
+    let instruction = instruction
+        .replace("{labels}", &label_list.join(", "))
+        .replace("{text}", text);
+    let spec_line = if body.multi_label {
+        "Respond with ONLY a JSON object: {\"labels\": [\"<label>\", ...], \"reasoning\": \"one short sentence\"}"
+    } else {
+        "Respond with ONLY a JSON object: {\"label\": \"<one label>\", \"reasoning\": \"one short sentence\"}"
+    };
+    let tail = if is_structured_template {
+        String::new()
+    } else if has_labels_slot && has_text_slot {
+        format!("\n\n{spec_line}")
+    } else {
+        format!(
+            "\n\nAllowed labels ({}):\n{}\n\nText (truncated at 4000 chars):\n{}\n\n{spec_line}",
+            if body.multi_label { "choose ALL that apply, output as JSON" } else { "choose exactly one, output as JSON" },
+            label_list.iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n"),
+            truncate_text(text, 4000),
+        )
+    };
+    format!("{instruction}{tail}")
+}
+
+/// Prompt for a batch of items: ONE call classifies all of them. Item
+/// texts are truncated harder than in the single path (1000 chars) so a
+/// batch stays within small-model contexts.
+fn build_batch_prompt(
+    body: &AnnotateRequest,
+    chunk: &[(DataItem, String)],
+    label_list: &[String],
+) -> String {
+    let task = if body.instruction.trim().is_empty() {
+        "Classify each item into the allowed labels.".to_string()
+    } else {
+        body.instruction.trim().to_string()
+    };
+    let vocabulary = label_list
+        .iter()
+        .map(|l| format!("- {l}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let items_block = chunk
+        .iter()
+        .enumerate()
+        .map(|(i, (_, text))| format!("[{}] {}", i + 1, truncate_text(text, 1000)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (assign_rule, entry_format) = if body.multi_label {
+        (
+            "Assign ALL applicable labels to each item.",
+            "\"labels\": [\"<label>\", ...]",
+        )
+    } else {
+        (
+            "Assign exactly ONE label to each item.",
+            "\"label\": \"<one label>\"",
+        )
+    };
+    format!(
+        "{task}\n\nAllowed labels (verbatim vocabulary):\n{vocabulary}\n\nClassify EACH of the {} items below. {assign_rule}\n\nItems:\n{items_block}\n\nRespond ONLY with a JSON object: {{\"results\": [{{\"index\": 1, {entry_format}, \"reasoning\": \"one short sentence\"}}, ...]}} — exactly one entry per item, \"index\" as given above.",
+        chunk.len()
+    )
+}
+
+/// One LLM call, Vibe-CLI or OpenAI-compatible HTTP. Returns the model's
+/// message content or an error string (per-item/batch error reporting).
+async fn call_provider_once(
+    state: &AppState,
+    provider: &crate::providers::Provider,
+    model: &str,
+    url: &str,
+    prompt: &str,
+) -> Result<String, String> {
+    // Vibe providers run via the CLI (same as the assistant chat) — the
+    // direct HTTP path below is OpenAI-compatible only.
+    if provider.kind == crate::providers::ProviderKind::Vibe {
+        return crate::routes::assistant::call_model_once(
+            state,
+            provider,
+            &[json!({"role": "user", "content": prompt})],
+        )
+        .await
+        .map_err(|e| e.0.to_string());
+    }
+    let payload = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.0,
+    });
+    let mut req = state.http_client.post(url).json(&payload);
+    if let Some(key) = provider.api_key.as_deref() {
+        if !key.is_empty() && !key.ends_with('…') {
+            req = req.bearer_auth(key);
+        }
+    }
+    let response = req
+        .send()
+        .await
+        .map_err(|e| format!("provider unreachable: {e}"))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let detail = response.text().await.unwrap_or_default();
+        return Err(format!("provider {status}: {}", truncate_text(&detail, 200)));
+    }
+    let completion: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("bad provider response: {e}"))?;
+    Ok(completion["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .to_string())
 }
 
 /// Execute the annotation engine for a data-run `ai_annotate` stage. The

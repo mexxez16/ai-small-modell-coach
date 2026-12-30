@@ -1374,6 +1374,8 @@ async fn stage_ai_annotate(
         "multi_label": config.get("multi_label").and_then(|v| v.as_bool()).unwrap_or(false),
         // Deterministic vocabulary check — user-switchable (card 4).
         "strict_labels": config.get("strict_labels").and_then(|v| v.as_bool()).unwrap_or(true),
+        // Items per LLM call (batch annotate; engine default 8 when absent).
+        "batch_size": config.get("batch_size").and_then(|v| v.as_u64()),
         "model": config.get("model").and_then(|v| v.as_str()).map(|s| s.to_string()),
         // Rendered into the default instruction template's frontmatter.
         "run_id": config.get("run_id").and_then(|v| v.as_str()).map(|s| s.to_string()),

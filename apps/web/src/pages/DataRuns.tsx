@@ -576,6 +576,7 @@ type RunConfig = {
   labelPrompt: string;
   strictLabels: boolean;
   aiLimit: number;
+  aiBatchSize: number;
   modelOverride: string;
   reviewRequired: boolean;
   reviewPerType: boolean;
@@ -628,6 +629,7 @@ const DEFAULT_CONFIG: RunConfig = {
   labelPrompt: "",
   strictLabels: true,
   aiLimit: 0,
+  aiBatchSize: 8,
   modelOverride: "",
   reviewRequired: true,
   reviewPerType: false,
@@ -763,6 +765,7 @@ function stagesFromConfig(c: RunConfig, mapping?: MappingState): DataRunStage[] 
         strict_labels: c.strictLabels,
         kinds: c.exampleTypes,
         limit: c.aiLimit,
+        batch_size: c.aiBatchSize,
         model: c.modelOverride || undefined,
         review: { required: c.reviewRequired, per_type: c.reviewPerType },
       },
@@ -839,6 +842,7 @@ function configFromStages(stages: DataRunStage[]): RunConfig {
       c.strictLabels = cfg.strict_labels === undefined ? true : Boolean(cfg.strict_labels);
       c.exampleTypes = Array.isArray(cfg.kinds) && cfg.kinds.length ? (cfg.kinds as string[]) : c.exampleTypes;
       c.aiLimit = Number(cfg.limit ?? 0);
+      c.aiBatchSize = Number(cfg.batch_size ?? 8);
       const review = cfg.review as { required?: boolean; per_type?: boolean } | undefined;
       c.reviewRequired = review?.required ?? true;
       c.reviewPerType = review?.per_type ?? false;
@@ -2061,6 +2065,7 @@ export default function DataRuns() {
         if (fileDefaults.instruction) merged.instruction = String(fileDefaults.instruction);
         if (fileDefaults.labels) merged.aiLabels = Array.isArray(fileDefaults.labels) ? (fileDefaults.labels as string[]).join(", ") : String(fileDefaults.labels);
         if (fileDefaults.limit !== undefined) merged.aiLimit = Number(fileDefaults.limit);
+        if (fileDefaults.batch_size !== undefined) merged.aiBatchSize = Number(fileDefaults.batch_size);
         if (fileDefaults.model) merged.modelOverride = String(fileDefaults.model);
         if (fileDefaults.modelOverride) merged.modelOverride = String(fileDefaults.modelOverride);
         if (fileDefaults.review_required !== undefined) merged.reviewRequired = Boolean(fileDefaults.review_required);
@@ -2137,6 +2142,7 @@ export default function DataRuns() {
       labelPrompt: "processing",
       strictLabels: "processing",
       aiLimit: "processing",
+      aiBatchSize: "processing",
       modelOverride: "processing",
       reviewRequired: "curation",
       reviewPerType: "curation",
@@ -2170,6 +2176,7 @@ export default function DataRuns() {
     if (key === "labelPrompt") snake.label_analysis_prompt = value;
     if (key === "strictLabels") snake.strict_labels = value;
     if (key === "aiLimit") snake.limit = value;
+    if (key === "aiBatchSize") snake.batch_size = value;
     if (key === "modelOverride") snake.model = value;
     if (key === "reviewRequired") snake.review_required = value;
     if (key === "reviewPerType") snake.review_per_type = value;
@@ -2572,6 +2579,7 @@ export default function DataRuns() {
           sample_char_budget: cfg.labelSampleChars,
           strict_labels: cfg.strictLabels,
           limit: cfg.aiLimit,
+          batch_size: cfg.aiBatchSize,
           model: cfg.modelOverride,
         };
       case "curation":
@@ -2634,6 +2642,7 @@ export default function DataRuns() {
         : String(values.labels);
     }
     if (values.limit !== undefined) next.aiLimit = Number(values.limit);
+    if (values.batch_size !== undefined) next.aiBatchSize = Number(values.batch_size);
     if (values.label_analysis_prompt !== undefined) next.labelPrompt = String(values.label_analysis_prompt);
     if (values.strict_labels !== undefined) next.strictLabels = Boolean(values.strict_labels);
     if (values.model !== undefined) next.modelOverride = String(values.model ?? "");
@@ -3476,6 +3485,18 @@ export default function DataRuns() {
                     min={0}
                     value={cfg.aiLimit}
                     onChange={(e) => updateAndPersist("aiLimit", Number(e.target.value))}
+                    disabled={!cfg.providerId}
+                    style={{ width: 90, marginLeft: 6 }}
+                  />
+                </label>
+                <label>
+                  Batch size
+                  <input
+                    className="input"
+                    type="number"
+                    min={1}
+                    value={cfg.aiBatchSize}
+                    onChange={(e) => updateAndPersist("aiBatchSize", Number(e.target.value))}
                     disabled={!cfg.providerId}
                     style={{ width: 90, marginLeft: 6 }}
                   />
