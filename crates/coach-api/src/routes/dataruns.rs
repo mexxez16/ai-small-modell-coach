@@ -1704,7 +1704,7 @@ fn next_repeat(category_dir: &std::path::Path, prefix: &str) -> usize {
 /// compatible; pair items serialize as subj <SEP> pred <SEP> obj).
 fn bundle_line(item: &DataItem) -> Value {
     let text = item_surface_text(item, " <SEP> ");
-    json!({
+    let mut line = json!({
         "text": text,
         "label": item.label,
         "type": "textcat",
@@ -1713,7 +1713,16 @@ fn bundle_line(item: &DataItem) -> Value {
             "source": item.source,
             "status": format!("{:?}", item.status).to_lowercase(),
         }
-    })
+    });
+    // Multi-label positives ride along so bundle exports (6.1 train/dev
+    // JSONL) do not lose the full label path — same convention as the
+    // textcat head export.
+    if !item.input_fields.labels.is_empty() {
+        line.as_object_mut()
+            .expect("bundle line is an object")
+            .insert("labels".into(), json!(item.input_fields.labels));
+    }
+    line
 }
 
 /// Export bundle (`POST /api/data-runs/{id}/export-bundle`, body: dev_ratio):

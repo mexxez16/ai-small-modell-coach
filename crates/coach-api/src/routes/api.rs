@@ -2180,15 +2180,29 @@ pub(crate) async fn render_docbin_bytes(
                 })
                 .unwrap_or(true)
         })
+        // Rejected items never reach the worker (its split pattern only
+        // allows train/dev/eval — sending "rejected" failed the whole
+        // request with a 422).
+        .filter(|i| i.status != DataItemStatus::Rejected)
         .map(|i| {
-            json!({
-                "text": i.input_fields.text.clone().unwrap_or_default(),
+            let mut rec = json!({
+                // Shared surface helper: pair items export their triple
+                // text, never an empty string.
+                "text": crate::routes::dataruns::item_surface_text(i, " <SEP> "),
                 "label": i.label,
-                "split": match i.status {
-                    DataItemStatus::Rejected => "rejected",
+                "split": match i.split {
+                    DataSplit::Dev => "dev",
+                    DataSplit::Eval => "eval",
                     _ => "train",
                 },
-            })
+            });
+            // Multi-label positives ride along for the worker's doc.cats.
+            if !i.input_fields.labels.is_empty() {
+                rec.as_object_mut()
+                    .expect("record is an object")
+                    .insert("labels".into(), json!(i.input_fields.labels));
+            }
+            rec
         })
         .collect();
 
@@ -2320,7 +2334,7 @@ pub async fn export_dataset(
         // Surface form spaCy CLI and the DocBin worker expect — shared helper
         // (pair items without a relation triple export their plain text).
         let text = crate::routes::dataruns::item_surface_text(item, " <SEP> ");
-        let line = json!({
+        let mut line = json!({
             "text": text,
             "label": item.label,
             "type": "textcat",
@@ -2330,6 +2344,13 @@ pub async fn export_dataset(
                 "status": format!("{:?}", item.status).to_lowercase(),
             }
         });
+        // Multi-label positives ride along (same convention as the
+        // textcat head export and bundle lines).
+        if !item.input_fields.labels.is_empty() {
+            line.as_object_mut()
+                .expect("export line is an object")
+                .insert("labels".into(), json!(item.input_fields.labels));
+        }
         lines.push(line.to_string());
     }
     let body = lines.join("\n");

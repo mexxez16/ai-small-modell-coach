@@ -171,6 +171,40 @@ def test_convert_docbin_roundtrip(render_worker):
     assert any("negative" in c for c in cats)
 
 
+def test_convert_docbin_multilabel_verbatim(render_worker):
+    """Multi-label items keep their full VERBATIM positive set in doc.cats
+    (no kebab-casing — canonical label space is verbatim)."""
+    items = [
+        {
+            "text": "A history is a process.",
+            "label": "History",
+            "labels": ["History", "Process", "Occurrent"],
+            "split": "train",
+        },
+        {
+            "text": "A temporal interval is one-dimensional.",
+            "label": "Temporal Interval",
+            "split": "train",
+        },
+    ]
+    status, payload = _post_docbin(render_worker, items)
+    assert status == 200, payload
+
+    import base64
+
+    from spacy.tokens import DocBin
+
+    docbin = DocBin().from_bytes(base64.b64decode(payload["docbin_b64"]))
+    nlp = __import__("spacy").blank("en")
+    docs = list(docbin.get_docs(nlp.vocab))
+    assert len(docs) == 2
+    cats = [set(doc.cats) for doc in docs]
+    # multi-label item: full verbatim path, no kebab-casing
+    assert {"History", "Process", "Occurrent"} in cats
+    # single-label item: verbatim multi-word label preserved
+    assert {"Temporal Interval"} in cats
+
+
 def _post_docbin(base: str, items: list) -> tuple[int, dict]:
     req = urllib.request.Request(
         f"{base}/convert_docbin",

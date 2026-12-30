@@ -76,7 +76,10 @@ class ConvertItem(BaseModel):
     # instead of failing the whole batch.
     text: str = Field(max_length=TEXT_LIMIT)
     label: str = ""
-    # train/dev/eval/rejected — key of the returned per-split docbin
+    # Multi-label positives (verbatim). When non-empty they win over
+    # `label` for doc.cats — same convention as the JSONL exports.
+    labels: List[str] = Field(default_factory=list)
+    # train/dev/eval — key of the returned per-split docbin
     split: str = Field(default="train", pattern="^(train|dev|eval)$")
 
 
@@ -253,13 +256,18 @@ def create_app(model: str) -> FastAPI:
         nlp_current: Any = state["nlp"]
 
         for idx, item in enumerate(req.items):
-            label_kebab = item.label.strip().lower().replace(" ", "-")
-            if not item.text.strip() or not label_kebab:
+            # Labels stay VERBATIM (canonical label space, "case is
+            # semantic") — no kebab-casing here; the API, the JSONL
+            # exports and config.cfg all use the stored form.
+            positives = [l for l in item.labels if l.strip()] or (
+                [item.label] if item.label.strip() else []
+            )
+            if not item.text.strip() or not positives:
                 skipped.append({"index": idx, "reason": "empty text or label"})
                 continue
             split = item.split if item.split in ("train", "dev", "eval") else "train"
             doc = nlp_current.make_doc(item.text)
-            doc.cats = {label_kebab: 1.0}
+            doc.cats = {label: 1.0 for label in positives}
             docbins.setdefault(split, DocBin(store_user_data=True)).add(doc)
             counts[split] = counts.get(split, 0) + 1
 
