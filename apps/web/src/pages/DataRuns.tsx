@@ -2825,7 +2825,7 @@ export default function DataRuns() {
                 Save only
               </button>
               <button className="button button-primary" disabled={busy || !cfg.sourceId} onClick={() => void saveAndExecute()}>
-                Save + execute
+                Save &amp; execute
               </button>
             </div>
           </div>
@@ -4425,6 +4425,21 @@ export default function DataRuns() {
         </div>
       )}
     </div>
+    {cfg.generatedExamples.trim() && (
+      <div className="field-row" style={{ gap: 8, marginBottom: 8, alignItems: "center", flexWrap: "wrap" }}>
+        <button
+          className="button button-primary"
+          disabled={busy || !cfg.sourceId}
+          onClick={() => void saveAndExecute()}
+        >
+          Save &amp; execute
+        </button>
+        <span className="stat-label">
+          Imports the {countGenExExamples(cfg.generatedExamples)} saved examples as reviewable items
+          (one per label, status raw) — this is the step that makes them curatable below.
+        </span>
+      </div>
+    )}
     <ReviewCurationBlock
       runItems={runItems}
       hasDataset={Boolean(detail?.dataset_id)}
