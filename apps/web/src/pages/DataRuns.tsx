@@ -4717,12 +4717,29 @@ export default function DataRuns() {
                               (value as Record<string, unknown>)
                                 ? Object.fromEntries(
                                     Object.entries(value as Record<string, unknown>)
-                                      .filter(([k]) => k !== "stats" && k !== "skipped")
+                                      .filter(([k]) => k !== "stats" && k !== "skipped" && k !== "skip_reasons")
                                       .slice(0, 4),
                                   )
                                 : value,
                             )}
                           </span>
+                          {(() => {
+                            // Curation skip reasons (e.g. why 302 of 499
+                            // generated examples were not imported) stay
+                            // visible without expanding the stage result.
+                            const sr = (value as Record<string, unknown>)?.skip_reasons as
+                              | Record<string, number>
+                              | undefined;
+                            if (!sr || Object.keys(sr).length === 0) return null;
+                            return (
+                              <span style={{ color: "var(--color-warning, #d9a036)" }}>
+                                {" · skips: "}
+                                {Object.entries(sr)
+                                  .map(([r, n]) => `${r}: ${n}`)
+                                  .join(", ")}
+                              </span>
+                            );
+                          })()}
                         </summary>
                         <pre style={{ margin: "4px 0 0 16px", whiteSpace: "pre-wrap", fontSize: 12 }}>
                           {JSON.stringify(value, null, 2)}

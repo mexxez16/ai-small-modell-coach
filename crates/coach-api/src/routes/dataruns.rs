@@ -1132,6 +1132,7 @@ fn stage_curation(
 
     let mut added = 0usize;
     let mut skipped = 0usize;
+    let mut skip_reasons: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut per_kind: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for (idx, ex) in examples.iter().enumerate() {
         let ty = ex.get("type").and_then(|t| t.as_str()).unwrap_or("example");
@@ -1165,6 +1166,7 @@ fn stage_curation(
         let dedupe_text = example_text(ex);
         if dedupe_text.is_empty() {
             skipped += 1;
+            *skip_reasons.entry("empty_text".into()).or_default() += 1;
             continue;
         }
         let mut labels: Vec<String> = ex
@@ -1188,6 +1190,7 @@ fn stage_curation(
             let canonical = labels.last().cloned().unwrap_or_else(|| negative_label.clone());
             if !seen.insert((dedupe_text.clone(), canonical.clone())) {
                 skipped += 1;
+                *skip_reasons.entry("duplicate_text_label".into()).or_default() += 1;
                 continue;
             }
             let item = DataItem {
@@ -1216,6 +1219,7 @@ fn stage_curation(
         for label in labels {
             if !seen.insert((dedupe_text.clone(), label.clone())) {
                 skipped += 1;
+                *skip_reasons.entry("duplicate_text_label".into()).or_default() += 1;
                 continue;
             }
             let item = DataItem {
@@ -1241,6 +1245,7 @@ fn stage_curation(
     Ok(json!({
         "added": added,
         "skipped": skipped,
+        "skip_reasons": skip_reasons,
         "removed_orphans": removed_orphans,
         "per_kind": per_kind,
         "source_examples": examples.len(),
