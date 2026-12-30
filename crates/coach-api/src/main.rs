@@ -1019,6 +1019,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn curation_stage_multi_label_import() {
+        let app = build_router(AppState::new(AppConfig {
+            port: None,
+            token: None,
+            web_dist: None,
+            data_dir: Some(test_data_dir("curation-multilabel")),
+        }));
+        let doc = serde_json::json!({"examples": [
+            {"text": "a laptop", "labels": ["entity", "continuant", "object"], "type": "example"},
+            {"text": "part_of (relation)", "labels": [], "type": "negative"}
+        ]});
+        let create = serde_json::json!({
+            "name": "multilabel-test",
+            "stages": [{"kind": "curation", "config": {
+                "generated_examples": doc.to_string(),
+                "multi_label": true
+            }}]
+        });
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/data-runs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(create.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(res.status().is_success());
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let run: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let run_id = run["id"].as_str().unwrap().to_string();
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/data-runs/{run_id}/execute"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(res.status().is_success());
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let run: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        // One item per example (2, not 4), mode reported.
+        assert_eq!(run["results"]["stage_0_curation"]["added"].as_u64(), Some(2));
+        assert_eq!(
+            run["results"]["stage_0_curation"]["mode"].as_str(),
+            Some("multi_label")
+        );
+        let dataset_id = run["dataset_id"].as_str().unwrap().to_string();
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/datasets/{dataset_id}/items"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let items: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let arr = items.as_array().unwrap();
+        assert_eq!(arr.len(), 2, "items: {arr:?}");
+        let laptop = arr
+            .iter()
+            .find(|i| i["text"].as_str() == Some("a laptop"))
+            .expect("laptop item missing");
+        // Canonical label = most specific (last) entry; full path in labels.
+        assert_eq!(laptop["label"].as_str(), Some("object"));
+        assert_eq!(
+            laptop["labels"].as_array().unwrap().len(),
+            3,
+            "labels array: {laptop}"
+        );
+        assert_eq!(laptop["labels"][0].as_str(), Some("entity"));
+        assert_eq!(laptop["labels"][2].as_str(), Some("object"));
+        let negative = arr
+            .iter()
+            .find(|i| i["text"].as_str() == Some("part_of (relation)"))
+            .expect("negative item missing");
+        assert_eq!(negative["label"].as_str(), Some("negative"));
+        assert_eq!(negative["labels"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
 
     async fn query_parses() {
 

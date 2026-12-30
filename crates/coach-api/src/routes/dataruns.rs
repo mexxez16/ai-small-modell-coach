@@ -1029,6 +1029,10 @@ fn stage_chunk(
 ///   already in the dataset.
 /// - Reconcile: raw leftovers of earlier imports whose text is gone from
 ///   the new document are deleted (user-decided items are never touched).
+/// - Target-schema-dependent: with `multi_label: true` in the stage config
+///   one item per example is created (label = most specific entry,
+///   input_fields.labels = full path) for the textcat multi_label export;
+///   otherwise one item per label as before.
 fn stage_curation(
     state: &crate::state::AppState,
     config: &Value,
@@ -1059,6 +1063,14 @@ fn stage_curation(
         .unwrap_or("negative")
         .trim()
         .to_string();
+    // Target-schema-dependent import: multi_label runs get ONE item per
+    // example (canonical label = most specific entry, full positive set in
+    // input_fields.labels for the textcat multi_label export); single_label
+    // runs keep one item per label.
+    let multi_label = config
+        .get("multi_label")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     // Text key of one example entry — shared by the reconcile pass and the
     // import loop so both agree on what "the same text" means (one
@@ -1168,6 +1180,39 @@ fn stage_curation(
         if labels.is_empty() {
             labels.push(negative_label.clone());
         }
+        if multi_label {
+            // One item per example: canonical label = most specific (last)
+            // entry of the root-first path; the full positive set rides in
+            // input_fields.labels, which the textcat multi_label export
+            // reads as "labels".
+            let canonical = labels.last().cloned().unwrap_or_else(|| negative_label.clone());
+            if !seen.insert((dedupe_text.clone(), canonical.clone())) {
+                skipped += 1;
+                continue;
+            }
+            let item = DataItem {
+                id: new_id(),
+                dataset_id: dataset_id.to_string(),
+                input_fields: InputFields {
+                    labels: labels.clone(),
+                    ..input_fields.clone()
+                },
+                label: canonical,
+                kind: kind.clone(),
+                source: format!("generated#{idx}"),
+                status: DataItemStatus::Raw,
+                split: DataSplit::Unassigned,
+                assignee: None,
+                notes: None,
+                updated_at: now(),
+            };
+            state.storage.put_data_item(item)?;
+            added += 1;
+            *per_kind
+                .entry(format!("{kind:?}").to_lowercase())
+                .or_default() += 1;
+            continue;
+        }
         for label in labels {
             if !seen.insert((dedupe_text.clone(), label.clone())) {
                 skipped += 1;
@@ -1199,6 +1244,7 @@ fn stage_curation(
         "removed_orphans": removed_orphans,
         "per_kind": per_kind,
         "source_examples": examples.len(),
+        "mode": if multi_label { "multi_label" } else { "single_label" },
     }))
 }
 

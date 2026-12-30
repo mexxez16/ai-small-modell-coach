@@ -28,7 +28,7 @@ function ReviewCurationBlock({
   runItems: Array<{
     id: string; text?: string | null; subject?: string | null;
     predicate?: string | null; object?: string | null;
-    label: string; status: string; source: string;
+    label: string; status: string; source: string; labels?: string[];
   }>;
   hasDataset: boolean;
   /** Guidance when generated examples exist but are not imported yet. */
@@ -161,6 +161,11 @@ function ReviewCurationBlock({
               </td>
               <td>
                 <span className="badge badge-neutral">{item.label}</span>
+                {item.labels && item.labels.length > 1 && (
+                  <div className="stat-label" style={{ marginTop: 2, fontSize: 11 }} title="Full multi-label path (input_fields.labels)">
+                    {item.labels.join(" · ")}
+                  </div>
+                )}
               </td>
               <td style={{ minWidth: 240 }}>
                 {statusView === "raw" ? (
@@ -772,6 +777,9 @@ function stagesFromConfig(c: RunConfig, mapping?: MappingState): DataRunStage[] 
         generated_examples: c.generatedExamples,
         review_required: c.reviewRequired,
         review_per_type: c.reviewPerType,
+        // Target-schema-dependent import: multi_label runs get one item per
+        // example with the full label path in input_fields.labels.
+        multi_label: isMultiLabel(c),
       },
     });
   }
@@ -1907,13 +1915,13 @@ export default function DataRuns() {
   const [runItems, setRunItems] = useState<Array<{
     id: string; text?: string | null; subject?: string | null;
     predicate?: string | null; object?: string | null;
-    label: string; status: string; source: string;
+    label: string; status: string; source: string; labels?: string[];
   }>>([]);
   useEffect(() => {
     if (!detail?.dataset_id) return;
     fetch(`/api/datasets/${detail.dataset_id}/items`)
       .then((r) => r.json())
-      .then((rows: Array<{ id: string; text?: string; subject?: string; predicate?: string; object?: string; label: string; status: string; source: string }>) => setRunItems(rows))
+      .then((rows: Array<{ id: string; text?: string; subject?: string; predicate?: string; object?: string; label: string; status: string; source: string; labels?: string[] }>) => setRunItems(rows))
       .catch((e) => setError(`Loading the dataset items failed: ${e instanceof Error ? e.message : String(e)}`));
   }, [detail?.dataset_id, detail?.updated_at, detail?.status]);
 
