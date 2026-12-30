@@ -692,7 +692,10 @@ pub async fn put_data_item(
     Json(body): Json<PutItem>,
 ) -> Result<Json<DataItem>, ApiError> {
     state.storage.get_dataset(&dataset_id)?;
-    let label = body.label.trim().to_lowercase().replace(' ', "-");
+    // Labels are stored VERBATIM (canonical label space, "case is semantic"
+    // M8) — no case/separator normalization on write. Comparisons elsewhere
+    // (annotate, export, validation) match via coach_core::model::label_key.
+    let label = body.label.trim().to_string();
     let item_id = new_id();
     let match_id = item_id.clone();
     // Target resolution: an explicit id wins (bulk operations use it); only
@@ -1698,6 +1701,10 @@ pub async fn annotate_items_core(
         // (User-Entscheidung in Karte 4) hält das Item fest und markiert
         // unbekannte Labels in den Notes statt es zu verwerfen.
         let strict = body.strict_labels.unwrap_or(true);
+        // Canonical label matching (coach_core::model::match_labels): model
+        // output is compared via label_key (case/separator-insensitive) and
+        // matched labels are stored in the VOCABULARY's verbatim form, so the
+        // dataset stays in one label space (storage is verbatim by design).
         let (new_label, model_labels, unknown_labels) = if body.multi_label {
             let chosen: Vec<String> = parsed
                 .get("labels")
@@ -1705,45 +1712,42 @@ pub async fn annotate_items_core(
                 .map(|a| {
                     a.iter()
                         .filter_map(|l| l.as_str())
-                        .map(|s| s.trim().to_lowercase().replace(' ', "_").replace('-', "_"))
+                        .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            let mut seen = std::collections::BTreeSet::new();
-            let mut ok: Vec<String> = Vec::new();
-            let mut unknown: Vec<String> = Vec::new();
-            for l in chosen {
-                if !seen.insert(l.clone()) {
-                    continue;
-                }
-                if label_list.contains(&l) {
-                    ok.push(l);
-                } else {
-                    unknown.push(l);
-                }
-            }
-            let first = ok.first().cloned().unwrap_or_default();
-            (first, ok, unknown)
+            let (matched, unknown) = coach_core::model::match_labels(&chosen, &label_list);
+            let first = matched.first().cloned().unwrap_or_default();
+            (first, matched, unknown)
         } else {
             let one = parsed
                 .get("label")
                 .and_then(|l| l.as_str())
-                .map(|s| s.trim().to_lowercase().replace(' ', "_").replace('-', "_"))
+                .map(|s| s.trim().to_string())
                 .unwrap_or_default();
-            let unknown = if !one.is_empty() && !label_list.contains(&one) {
-                vec![one.clone()]
+            let (matched, unknown) = if one.is_empty() {
+                (Vec::new(), Vec::new())
             } else {
-                Vec::new()
+                coach_core::model::match_labels(&[one.clone()], &label_list)
             };
-            (one.clone(), vec![one], unknown)
+            // Matched: verbatim vocabulary form. Unmatched (non-strict mode
+            // only): the raw model string, flagged in the notes below.
+            let new_label = matched.first().cloned().unwrap_or_else(|| one.clone());
+            (new_label.clone(), vec![new_label], unknown)
         };
         let in_vocab = !new_label.is_empty() && unknown_labels.is_empty();
         if strict && !in_vocab {
             failed += 1;
-            errors.push(format!(
-                "item {item_id}: model label \"{new_label}\" not in allowed labels"
-            ));
+            let detail = if unknown_labels.is_empty() {
+                format!("model label \"{new_label}\" not in allowed labels")
+            } else {
+                format!(
+                    "model label(s) [{}] not in allowed labels",
+                    unknown_labels.join(", ")
+                )
+            };
+            errors.push(format!("item {item_id}: {detail}"));
             continue;
         }
         if new_label.is_empty() {
@@ -1878,20 +1882,32 @@ pub async fn dataset_validation(
                 "detail": "Item hat kein Label",
             }));
         }
-        // 3) Label not kebab-case (breaks the canonical label space).
-        if !item.label.is_empty()
-            && (item.label != item.label.to_lowercase()
-                || item.label.contains(' ')
-                || item.label != item.label.trim())
-        {
+        *label_space.entry(item.label.clone()).or_default() += 1;
+    }
+
+    // 3) Label collisions: distinct stored labels sharing one canonical key
+    // (e.g. "Material Entity" vs "material-entity") split a single concept
+    // into multiple cats. Storage is verbatim by design (M8) — this warns
+    // about duplicate representations, not about case or separators.
+    let mut by_key: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for label in label_space.keys() {
+        by_key
+            .entry(coach_core::model::label_key(label))
+            .or_default()
+            .insert(label.clone());
+    }
+    for (key, variants) in &by_key {
+        if variants.len() > 1 {
             issues.push(json!({
-                "item_id": item.id,
+                "item_id": serde_json::Value::Null,
                 "severity": "warning",
-                "rule": "label-normalization",
-                "detail": format!("Label \"{}\" ist nicht kebab-case", item.label),
+                "rule": "label-collision",
+                "detail": format!(
+                    "Label-Kollision (kanonischer Schluessel \"{key}\"): {}",
+                    variants.iter().cloned().collect::<Vec<_>>().join(" | ")
+                ),
             }));
         }
-        *label_space.entry(item.label.clone()).or_default() += 1;
     }
 
     // 4) Same text with different labels — ambiguous supervision.

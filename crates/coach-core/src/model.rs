@@ -379,3 +379,92 @@ pub struct DataRun {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
+
+/// Canonical comparison key for labels — used ONLY for matching, never for
+/// storage. Storage stays verbatim ("case is semantic", M8); comparisons
+/// unify case and separators so "Material Entity", "material-entity" and
+/// "material_entity" all match the same vocabulary entry.
+pub fn label_key(label: &str) -> String {
+    label
+        .trim()
+        .to_lowercase()
+        .replace([' ', '-', '_', '.'], "_")
+        .split('_')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+/// Match model-provided labels against a vocabulary via [`label_key`].
+/// Returns (matched, unknown): matched entries come back in the
+/// VOCABULARY's verbatim form (deduplicated, order preserved), unknown
+/// entries as the raw trimmed model strings. Callers store the verbatim
+/// form so the dataset stays in one label space.
+pub fn match_labels(model_labels: &[String], vocabulary: &[String]) -> (Vec<String>, Vec<String>) {
+    let lookup: std::collections::HashMap<String, &String> = vocabulary
+        .iter()
+        .map(|v| (label_key(v), v))
+        .collect();
+    let mut matched: Vec<String> = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for raw in model_labels {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        match lookup.get(&label_key(raw)) {
+            Some(verbatim) => {
+                if seen.insert((*verbatim).clone()) {
+                    matched.push((*verbatim).clone());
+                }
+            }
+            None => unknown.push(raw.to_string()),
+        }
+    }
+    (matched, unknown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_key_unifies_case_and_separators() {
+        assert_eq!(label_key("Material Entity"), "material_entity");
+        assert_eq!(label_key("material-entity"), "material_entity");
+        assert_eq!(label_key("material_entity"), "material_entity");
+        assert_eq!(label_key("  Material   Entity "), "material_entity");
+        assert_eq!(label_key("Entity"), "entity");
+        assert_eq!(label_key("not-an-entity"), "not_an_entity");
+    }
+
+    #[test]
+    fn match_labels_returns_verbatim_vocabulary_form() {
+        let vocab = vec!["Material Entity".to_string(), "not-an-entity".to_string()];
+        let model = vec![
+            "material entity".to_string(),
+            "MATERIAL-ENTITY".to_string(),
+            "unknown thing".to_string(),
+        ];
+        let (matched, unknown) = match_labels(&model, &vocab);
+        assert_eq!(matched, vec!["Material Entity".to_string()]);
+        assert_eq!(unknown, vec!["unknown thing".to_string()]);
+    }
+
+    #[test]
+    fn match_labels_kebab_model_output_matches_verbatim_vocab() {
+        let vocab = vec!["Material Entity".to_string()];
+        let model = vec!["material-entity".to_string()];
+        let (matched, unknown) = match_labels(&model, &vocab);
+        assert_eq!(matched, vec!["Material Entity".to_string()]);
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn match_labels_empty_input() {
+        let (matched, unknown) = match_labels(&[], &["Entity".to_string()]);
+        assert!(matched.is_empty());
+        assert!(unknown.is_empty());
+    }
+}

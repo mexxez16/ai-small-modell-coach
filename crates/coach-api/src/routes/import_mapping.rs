@@ -92,15 +92,9 @@ pub fn suggest(content: &str) -> Value {
         Ok(v) => v,
         Err(_) => return json!({ "text": null, "label": null, "candidates": {} }),
     };
-    let rows: Vec<&Value> = match &root {
-        Value::Array(items) => items.iter().collect(),
-        Value::Object(map) => map
-            .get("rows")
-            .and_then(|r| r.as_array())
-            .map(|a| a.iter().collect())
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    };
+    // Shared row collection — handles top-level arrays, {"rows": [...]}, and
+    // dict-of-objects shapes (registries). One implementation, no drift.
+    let rows: Vec<Value> = collect_rows(&root);
     if rows.is_empty() {
         return json!({ "text": null, "label": null, "candidates": {} });
     }
@@ -191,17 +185,13 @@ pub fn extract_generic(
 
     let root: Value = serde_json::from_str(content)
         .map_err(|e| CoreError::InvalidQuery(format!("source is not valid JSON: {e}")))?;
-    let rows: Vec<Value> = match &root {
-        Value::Array(items) => items.iter().filter(|r| r.as_object().is_some()).cloned().collect(),
-        Value::Object(map) => match map.get("rows").and_then(|r| r.as_array()) {
-            Some(rows) => rows.iter().filter(|r| r.as_object().is_some()).cloned().collect(),
-            None => Vec::new(),
-        },
-        _ => Vec::new(),
-    };
+    // Shared row collection — handles top-level arrays, {"rows": [...]}, and
+    // dict-of-objects shapes (registries like {"entities": {...}}). One
+    // implementation, no drift with suggest()/gen-ex planning.
+    let rows: Vec<Value> = collect_rows(&root);
     if rows.is_empty() {
         return Err(CoreError::InvalidQuery(
-            "no row objects found (expected a JSON array of objects or {\"rows\": [...]})".into(),
+            "no row objects found (expected a JSON array of objects, {\"rows\": [...]}, or a dict of objects)".into(),
         ));
     }
 
@@ -3116,6 +3106,43 @@ mod tests {
             passthrough: passthrough.iter().map(|s| s.to_string()).collect(),
             reference_fields: Vec::new(),
         }
+    }
+
+    #[test]
+    fn extract_generic_handles_dict_of_objects() {
+        // Registry shape ({"entities": {...}}) — previously a hard error.
+        let content = r#"{"metadata": {"version": "1"}, "entities": {
+            "E00": {"definition": "An entity is anything that exists", "bfo_class": "Entity"},
+            "E01": {"definition": "A process unfolds in time", "bfo_class": "Process"}
+        }}"#;
+        let m = mapping("definition", Some("bfo_class"), vec![]);
+        let out = extract_generic(content, &m, "ds-test").expect("dict-of-objects import");
+        assert_eq!(out.items.len(), 2);
+        let mut labels: Vec<&str> = out.items.iter().map(|i| i.label.as_str()).collect();
+        labels.sort();
+        assert_eq!(labels, vec!["Entity", "Process"]); // verbatim stored
+        assert!(out.items.iter().all(|i| i
+            .input_fields
+            .text
+            .as_deref()
+            .map(|t| !t.is_empty())
+            .unwrap_or(false)));
+    }
+
+    #[test]
+    fn suggest_handles_dict_of_objects() {
+        // Registry shape — previously returned silent nulls.
+        let content = r#"{"entities": {
+            "E00": {"definition": "An entity is anything that exists", "bfo_class": "Entity"},
+            "E01": {"definition": "A process unfolds in time", "bfo_class": "Process"}
+        }}"#;
+        let hint = suggest(content);
+        assert_eq!(hint["text"], json!("definition"));
+        assert_eq!(hint["label"], json!("bfo_class"));
+        assert!(hint["candidates"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("bfo_class")));
     }
 
     #[test]

@@ -269,8 +269,17 @@ pub fn transform_record(
                 let mut cats = serde_json::Map::new();
                 let neg = json!(0.0);
                 let pos = json!(1.0);
+                // Canonical matching: positives may be stored in any
+                // representation (verbatim/kebab/snake) — they light up the
+                // VOCABULARY's verbatim cat key via label_key, so a label
+                // stored in a different form never silently yields 0.0.
+                let positive_keys: std::collections::BTreeSet<String> = positives
+                    .iter()
+                    .map(|p| coach_core::model::label_key(p))
+                    .collect();
                 for l in all_labels {
-                    cats.insert(l.clone(), if positives.contains(&l.as_str()) { pos.clone() } else { neg.clone() });
+                    let is_positive = positive_keys.contains(&coach_core::model::label_key(l));
+                    cats.insert(l.clone(), if is_positive { pos.clone() } else { neg.clone() });
                 }
                 Some(json!({ "text": text, "cats": Value::Object(cats) }))
             } else {
@@ -386,6 +395,33 @@ mod tests {
         let rec = json!({"text": "Das Multimeter misst Spannung", "label": "Process"});
         let out = transform_record(&t, &rec, &["Process".to_string(), "Entity".to_string()]).unwrap();
         assert_eq!(out["cats"], json!({"Process": 1.0, "Entity": 0.0}));
+    }
+
+    #[test]
+    fn textcat_multi_label_matches_mixed_representations() {
+        // Canonical matching: positives stored as kebab/snake/caps still
+        // light up the vocabulary's VERBATIM cat key (no silent 0.0).
+        let t = TargetSchema {
+            component: "textcat".into(),
+            architecture: "".into(),
+            mode: "multi_label".into(),
+            spans_key: String::new(),
+        };
+        let rec = json!({
+            "text": "Ein Hammer ist ein Werkzeug",
+            "label": "material-entity",
+            "labels": ["material-entity", "OBJECT"]
+        });
+        let out = transform_record(
+            &t,
+            &rec,
+            &["Material Entity".to_string(), "Object".to_string(), "Entity".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            out["cats"],
+            json!({"Material Entity": 1.0, "Object": 1.0, "Entity": 0.0})
+        );
     }
 
     #[test]
