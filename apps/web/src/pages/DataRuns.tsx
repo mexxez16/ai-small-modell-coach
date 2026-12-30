@@ -37,7 +37,7 @@ function ReviewCurationBlock({
   onEditLabel: (itemId: string, label: string) => Promise<void>;
 }) {
   const [page, setPage] = useState(0);
-  const [pageSize, setPageSize] = useState(10);
+  const [pageSize, setPageSize] = useState(25);
   const [reviewMode, setReviewMode] = useState<"deck" | "both" | "table">("both");
   const [statusView, setStatusView] = useState("raw");
 
@@ -65,6 +65,32 @@ function ReviewCurationBlock({
         <span className="stat-label">
           To review: {raw.length} of {runItems.length} items (raw)
         </span>
+        <span className="stat-label" title={`Reviewed ${runItems.length - raw.length} of ${runItems.length} items`}>
+          Reviewed {runItems.length - raw.length}/{runItems.length}
+        </span>
+        <div
+          style={{
+            width: 120,
+            height: 8,
+            background: "var(--color-bg, #14161a)",
+            border: "1px solid var(--color-border-strong)",
+            borderRadius: 4,
+            overflow: "hidden",
+          }}
+          role="progressbar"
+          aria-valuenow={runItems.length - raw.length}
+          aria-valuemin={0}
+          aria-valuemax={runItems.length}
+          aria-label="review progress"
+        >
+          <div
+            style={{
+              width: `${runItems.length ? ((runItems.length - raw.length) / runItems.length) * 100 : 0}%`,
+              height: "100%",
+              background: "var(--color-success, #3fb950)",
+            }}
+          />
+        </div>
         <div className="field-row" style={{ gap: 6, flexWrap: "wrap" }} role="group" aria-label="Status view">
           {(["raw", "approved", "curated", "rejected"] as const).map((st) => {
             const n = runItems.filter((i) => i.status === st).length;
@@ -97,19 +123,23 @@ function ReviewCurationBlock({
             </button>
           ))}
         </div>
-        <select
-          className="select"
-          value={pageSize}
-          onChange={(e) => {
-            setPageSize(Number(e.target.value));
-            setPage(0);
-          }}
-          aria-label="items per page"
-        >
-          <option value={10}>10</option>
-          <option value={20}>20</option>
-          <option value={50}>50</option>
-        </select>
+        <label className="stat-label" style={{ display: "flex", alignItems: "center", gap: 4 }}>
+          Batch size
+          <input
+            className="input"
+            type="number"
+            min={1}
+            max={500}
+            value={pageSize}
+            onChange={(e) => {
+              const v = Math.max(1, Math.min(500, Number(e.target.value) || 1));
+              setPageSize(v);
+              setPage(0);
+            }}
+            style={{ width: 70 }}
+            aria-label="batch size (items per page)"
+          />
+        </label>
         <span className="stat-label">
           Page {safePage + 1}/{pageCount}
         </span>
@@ -129,6 +159,24 @@ function ReviewCurationBlock({
         >
           →
         </button>
+        {statusView === "raw" && rows.length > 0 && (
+          <span style={{ display: "flex", gap: 6 }} role="group" aria-label="batch actions">
+            <button
+              className="button button-success"
+              title={`Approve all ${rows.length} items on this page`}
+              onClick={() => void Promise.all(rows.map((i) => onDecide(i.id, "approved")))}
+            >
+              Approve batch ({rows.length})
+            </button>
+            <button
+              className="button button-danger"
+              title={`Reject all ${rows.length} items on this page`}
+              onClick={() => void Promise.all(rows.map((i) => onDecide(i.id, "rejected")))}
+            >
+              Reject batch ({rows.length})
+            </button>
+          </span>
+        )}
       </div>
 
       {(reviewMode === "deck" || reviewMode === "both") && statusView === "raw" && (
