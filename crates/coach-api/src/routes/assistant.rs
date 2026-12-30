@@ -1203,6 +1203,7 @@ Your task in THIS call: produce ONLY examples of type "{type}".
 Labels (use ONLY these; multi-label: assign the FULL applicable set, i.e.
 every ancestor class from the vocabulary, not just the leaf): {labels}
 
+{vocabulary}
 {retry_note}
 ## Output format
 {output_format}

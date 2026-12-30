@@ -1377,6 +1377,53 @@ export default function DataRuns() {
   // One caller for the full run AND for regenerating a single example type:
   // single-type calls merge into the existing raw document (replace that
   // type's examples, dedupe by text) instead of overwriting everything.
+  // P6: a JSON label vocabulary travels as a STRUCTURED field into the
+  // system prompt (own section) instead of being stuffed into the user
+  // prompt as "Additional instruction" (which contradicted the system
+  // prompt's labels line). Free-text instructions still go as instruction.
+  // Tolerant parsing: the stored prompt may hold the vocabulary more than
+  // once (appended across runs) — only the first complete JSON value counts.
+  const genExInstructionFields = (): { instruction: string; label_vocabulary?: unknown } => {
+    const raw = cfg.labelPrompt.trim();
+    if (!raw) return { instruction: "" };
+    const firstJsonValue = (text: string): unknown => {
+      const start = text.search(/[{[]/);
+      if (start < 0) return undefined;
+      let depth = 0;
+      let inStr = false;
+      let esc = false;
+      for (let i = start; i < text.length; i++) {
+        const c = text[i];
+        if (inStr) {
+          if (esc) esc = false;
+          else if (c === "\\") esc = true;
+          else if (c === '"') inStr = false;
+          continue;
+        }
+        if (c === '"') inStr = true;
+        else if (c === "{" || c === "[") depth++;
+        else if (c === "}" || c === "]") {
+          depth--;
+          if (depth === 0) {
+            try {
+              return JSON.parse(text.slice(start, i + 1));
+            } catch {
+              return undefined;
+            }
+          }
+        }
+      }
+      return undefined;
+    };
+    const parsed = firstJsonValue(raw) as { labels?: unknown } | unknown[] | undefined;
+    const vocab = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === "object" && Array.isArray((parsed as { labels?: unknown }).labels)
+        ? (parsed as { labels: unknown[] }).labels
+        : undefined;
+    if (vocab && vocab.length > 0) return { instruction: "", label_vocabulary: vocab };
+    return { instruction: raw };
+  };
   const callGenEx = async (types: string[]) => {
     if (!cfg.sourceId || !cfg.providerId || genExBusy) return;
     setGenExBusy(true);
@@ -1392,7 +1439,7 @@ export default function DataRuns() {
           labels: cfg.aiLabels.split(",").map((s) => s.trim()).filter(Boolean),
           example_types: types,
           mode: genExMode,
-          instruction: cfg.labelPrompt,
+          ...genExInstructionFields(),
           examples_per_label: cfg.examplesPerLabel || undefined,
           file_analysis: cfg.useFileAnalysis && cfg.fileAnalysis ? cfg.fileAnalysis : undefined,
         }),
@@ -1437,7 +1484,7 @@ export default function DataRuns() {
       labels: cfg.aiLabels.split(",").map((s) => s.trim()).filter(Boolean),
       example_types: cfg.exampleTypes,
       mode: genExMode,
-      instruction: cfg.labelPrompt,
+      ...genExInstructionFields(),
       examples_per_label: cfg.examplesPerLabel || undefined,
       file_analysis: cfg.useFileAnalysis && cfg.fileAnalysis ? cfg.fileAnalysis : undefined,
     }),

@@ -664,6 +664,7 @@ fn gen_ex_system(
     mode: &str,
     expertise: &str,
     labels_line: &str,
+    vocabulary_section: &str,
     target_count: u32,
     retry: bool,
 ) -> String {
@@ -695,6 +696,7 @@ fn gen_ex_system(
             ("expertise", expertise.to_string()),
             ("mode_rule", mode_rule),
             ("labels", labels_line.to_string()),
+            ("vocabulary", vocabulary_section.to_string()),
             ("rule", example_type_rule(t).to_string()),
             ("retry_note", retry_note),
             ("output_format", examples_output_format()),
@@ -795,6 +797,7 @@ struct GenExPlan {
     mode: String,
     expertise: String,
     labels_line: String,
+    vocabulary_section: String,
     target_count: u32,
     instruction: String,
     file_analysis: Option<String>,
@@ -839,7 +842,11 @@ impl GenExPlan {
                 self.doc_name, self.doc_chars, note, chunk_rows_n, self.total_items, chunk_text
             )
         };
-        let mut u = format!("{head}\n\nAdditional instruction:\n{}", self.instruction);
+        let mut u = if self.instruction.trim().is_empty() {
+            head
+        } else {
+            format!("{head}\n\nAdditional instruction:\n{}", self.instruction)
+        };
         if let Some(fa) = &self.file_analysis {
             u = append_file_analysis(u, fa);
         }
@@ -860,6 +867,7 @@ impl GenExPlan {
             &self.mode,
             &self.expertise,
             &self.labels_line,
+            &self.vocabulary_section,
             self.target_count,
             retry,
         )
@@ -891,10 +899,44 @@ fn plan_gen_ex(
     } else {
         body.example_types.clone()
     };
-    let labels_line = if body.labels.is_empty() {
-        "(none given — infer from the source)".to_string()
-    } else {
+    // A structured vocabulary travels in the SYSTEM prompt (own section),
+    // so the labels line and the vocabulary can no longer contradict each
+    // other. Free-text instructions still go to the user prompt.
+    let vocabulary_section = match &body.label_vocabulary {
+        Some(Value::Array(entries)) if !entries.is_empty() => {
+            let lines: Vec<String> = entries
+                .iter()
+                .map(|e| {
+                    if let Some(obj) = e.as_object() {
+                        let label = obj.get("label").and_then(|l| l.as_str()).unwrap_or("");
+                        let desc = obj.get("description").and_then(|d| d.as_str()).unwrap_or("");
+                        if desc.is_empty() {
+                            format!("- {label}")
+                        } else {
+                            format!("- {label}: {desc}")
+                        }
+                    } else if let Some(s) = e.as_str() {
+                        format!("- {s}")
+                    } else {
+                        String::new()
+                    }
+                })
+                .filter(|l| !l.is_empty() && l != "- ")
+                .collect();
+            if lines.is_empty() {
+                String::new()
+            } else {
+                format!("## Label vocabulary (use ONLY these labels)\n{}\n", lines.join("\n"))
+            }
+        }
+        _ => String::new(),
+    };
+    let labels_line = if !body.labels.is_empty() {
         body.labels.join(", ")
+    } else if !vocabulary_section.is_empty() {
+        "(see the Label vocabulary section below — use ONLY those labels)".to_string()
+    } else {
+        "(none given — infer from the source)".to_string()
     };
     // The LLM sees the rows, not a flat 12k excerpt. ALL rows go into ONE
     // call when they fit the context budget (large API models see the whole
@@ -944,6 +986,7 @@ fn plan_gen_ex(
         mode: body.mode.clone(),
         expertise,
         labels_line,
+        vocabulary_section,
         target_count,
         instruction: body.instruction.clone(),
         file_analysis: body.file_analysis.clone(),
@@ -1024,7 +1067,11 @@ pub async fn generate_examples(
             plan.total_items,
             lines.join("\n")
         );
-        let mut u = format!("{head}\n\nAdditional instruction:\n{}", plan.instruction);
+        let mut u = if plan.instruction.trim().is_empty() {
+            head
+        } else {
+            format!("{head}\n\nAdditional instruction:\n{}", plan.instruction)
+        };
         if let Some(fa) = &plan.file_analysis {
             u = append_file_analysis(u, fa);
         }
@@ -1211,6 +1258,12 @@ pub struct GenerateExamplesRequest {
     /// Optional LLM file analysis (pre-processing) appended to the user prompt.
     #[serde(default)]
     pub file_analysis: Option<String>,
+    /// Structured label vocabulary (e.g. [{"label": ..., "description": ...}, ...]).
+    /// Rendered into the SYSTEM prompt as its own section — not stuffed into
+    /// the user prompt as "Additional instruction" (which contradicted the
+    /// system prompt's labels line).
+    #[serde(default)]
+    pub label_vocabulary: Option<Value>,
 }
 
 fn default_mode() -> String {
@@ -2937,8 +2990,8 @@ mod tests {
 
     #[test]
     fn gen_ex_system_renders_all_placeholders_for_initial_and_retry() {
-        let sys = gen_ex_system("example", "extract", "data labeling", "A, B", 5, false);
-        let retry = gen_ex_system("negative", "generate", "data labeling", "A", 8, true);
+        let sys = gen_ex_system("example", "extract", "data labeling", "A, B", "", 5, false);
+        let retry = gen_ex_system("negative", "generate", "data labeling", "A", "", 8, true);
         for s in [&sys, &retry] {
             for ph in ["{mode}", "{type}", "{target_count}", "{expertise}", "{mode_rule}", "{labels}", "{rule}", "{retry_note}", "{output_format}", "{rendered_at}"] {
                 assert!(!s.contains(ph), "leftover placeholder {ph} in {s}");
